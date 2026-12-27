@@ -36,13 +36,13 @@ namespace {
 // ------------------------------------------------------------------ metrics
 constexpr int WIN_W = 300;
 constexpr int PAD = 12;
-constexpr int TITLE_H = 30;
 constexpr int RADAR_ROWS = 6;
 constexpr int RADAR_ROW_H = 21;
+constexpr int RADAR_STRIP_H = 32; // icon button strip inside the map's top-right
+constexpr int RADAR_H = RADAR_STRIP_H + RADAR_ROWS * RADAR_ROW_H + 4;
 constexpr int COMBAT_H = 152;
 constexpr int WORLD_H = 142;
 constexpr int CONTENT_H = COMBAT_H + WORLD_H;
-constexpr int FOOTER_H = 16;
 constexpr int kNoPos = -100000;
 
 // ------------------------------------------------------- flat square palette
@@ -105,12 +105,9 @@ struct App {
     HINSTANCE inst = nullptr;
     HWND hwnd = nullptr;
     UINT dpi = 96;
-    HFONT fTitle = nullptr;
-    HFONT fSection = nullptr;
     HFONT fBody = nullptr;
     HFONT fSmall = nullptr;
     HFONT fMono = nullptr;
-    HFONT fTiny = nullptr;
 
     std::unique_ptr<TrainerEngine> engine;
     SlimConfig cfg;
@@ -211,7 +208,7 @@ void SaveConfig() {
 
 // ------------------------------------------------------------------ fonts
 void DestroyFonts() {
-    for (HFONT* f : {&g.fTitle, &g.fSection, &g.fBody, &g.fSmall, &g.fMono, &g.fTiny}) {
+    for (HFONT* f : {&g.fBody, &g.fSmall, &g.fMono}) {
         if (*f) { DeleteObject(*f); *f = nullptr; }
     }
 }
@@ -223,12 +220,9 @@ void CreateFonts() {
                            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                            DEFAULT_PITCH | FF_SWISS, face);
     };
-    g.fTitle = mk(13, FW_SEMIBOLD, L"Microsoft YaHei UI");
-    g.fSection = mk(12, FW_SEMIBOLD, L"Microsoft YaHei UI");
     g.fBody = mk(12, FW_NORMAL, L"Microsoft YaHei UI");
     g.fSmall = mk(11, FW_NORMAL, L"Microsoft YaHei UI");
     g.fMono = mk(11, FW_NORMAL, L"Consolas");
-    g.fTiny = mk(10, FW_NORMAL, L"Microsoft YaHei UI");
 }
 
 // ---------------------------------------------------------------- GDI helpers
@@ -251,10 +245,6 @@ void AddHit(int id, const RECT& rc, int arg, bool enabled) {
 }
 
 bool IsHover(int id, int arg) { return g.hoverId == id && g.hoverArg == arg; }
-
-void DrawHairline(HDC dc, int x1, int x2, int y) {
-    FillSolidRect(dc, RECT{x1, y, x2, y + 1}, kBorderSubtle);
-}
 
 // ---------------------------------------------------------------- snapshot
 std::wstring FormatLevel(float v, bool whole) {
@@ -337,37 +327,32 @@ void SendSlimMerits(const LiveSnapshot& s) {
 
 // ------------------------------------------------------------------ layout
 struct Layout {
-    RECT title{};
+    RECT radar{};
     RECT expand{};
     RECT pin{};
     RECT close{};
-    RECT radarList{};
     RECT content{};
-    RECT footer{};
     int totalH = 0;
 };
 
 Layout ComputeLayout() {
     Layout L{};
-    L.title = Sc(0, 0, WIN_W, TITLE_H);
-    const int closeR = WIN_W - 10, closeL = closeR - 22;
-    L.close = Sc(closeL, 4, closeR, 26);
-    const int pinR = closeL - 4, pinL = pinR - 40;
-    L.pin = Sc(pinL, 4, pinR, 26);
-    const int expR = pinL - 4, expL = expR - 24;
-    L.expand = Sc(expL, 4, expR, 26);
+    L.radar = Sc(0, 0, WIN_W, RADAR_H);
 
-    int y = TITLE_H + 6;
-    const int listH = RADAR_ROWS * RADAR_ROW_H + 8;
-    L.radarList = Sc(PAD, y, WIN_W - PAD, y + listH);
-    y += listH;
+    // Three icon buttons live inside the map's top-right corner.
+    const int btn = 22, btnGap = 2, btnTop = 5;
+    const int closeR = WIN_W - 6, closeL = closeR - btn;
+    L.close = Sc(closeL, btnTop, closeR, btnTop + btn);
+    const int pinR = closeL - btnGap, pinL = pinR - btn;
+    L.pin = Sc(pinL, btnTop, pinR, btnTop + btn);
+    const int expR = pinL - btnGap, expL = expR - btn;
+    L.expand = Sc(expL, btnTop, expR, btnTop + btn);
+
+    int y = RADAR_H;
     if (g.expandSettings) {
-        y += 8;
-        L.content = Sc(PAD, y, WIN_W - PAD, y + CONTENT_H);
-        y += CONTENT_H;
+        L.content = Sc(PAD, y + 8, WIN_W - PAD, y + 8 + CONTENT_H);
+        y += 8 + CONTENT_H + 8;
     }
-    L.footer = Sc(PAD, y + 8, WIN_W - PAD, y + 8 + FOOTER_H);
-    y += 8 + FOOTER_H + 4;
     L.totalH = y;
     return L;
 }
@@ -466,6 +451,37 @@ void DrawChevron(HDC dc, int cx, int cy, bool up, COLORREF col) {
     SelectObject(dc, ob);
     SelectObject(dc, op);
     DeleteObject(br);
+    DeleteObject(pen);
+}
+
+void DrawPinIcon(HDC dc, int cx, int cy, COLORREF col) {
+    // Simple tack: flat cap, tapering body, short needle.
+    FillSolidRect(dc, RECT{cx - S(5), cy - S(6), cx + S(5), cy - S(4)}, col);
+    POINT body[4] = {
+        {cx - S(3), cy - S(4)}, {cx + S(3), cy - S(4)},
+        {cx + S(2), cy + S(1)}, {cx - S(2), cy + S(1)},
+    };
+    HBRUSH br = CreateSolidBrush(col);
+    HPEN pen = CreatePen(PS_SOLID, 1, col);
+    HGDIOBJ ob = SelectObject(dc, br);
+    HGDIOBJ op = SelectObject(dc, pen);
+    Polygon(dc, body, 4);
+    SelectObject(dc, ob);
+    SelectObject(dc, op);
+    DeleteObject(br);
+    DeleteObject(pen);
+    FillSolidRect(dc, RECT{cx - S(1), cy + S(1), cx + S(1), cy + S(6)}, col);
+}
+
+void DrawCloseIcon(HDC dc, int cx, int cy, COLORREF col) {
+    const int r = S(4);
+    HPEN pen = CreatePen(PS_SOLID, std::max(1, S(1)), col);
+    HGDIOBJ op = SelectObject(dc, pen);
+    MoveToEx(dc, cx - r, cy - r, nullptr);
+    LineTo(dc, cx + r + 1, cy + r + 1);
+    MoveToEx(dc, cx + r, cy - r, nullptr);
+    LineTo(dc, cx - r - 1, cy + r + 1);
+    SelectObject(dc, op);
     DeleteObject(pen);
 }
 
@@ -611,10 +627,38 @@ void DrawSettings(HDC dc, const RECT& c) {
 }
 
 void DrawRadar(HDC dc, const Layout& L) {
-    RECT list = L.radarList;
+    RECT list = L.radar;
     FillSolidRect(dc, list, kRadarWell);
+    {
+        HBRUSH brd = CreateSolidBrush(RGB(0x28, 0x26, 0x28));
+        FrameRect(dc, &list, brd);
+        DeleteObject(brd);
+    }
 
-    RECT inner{list.left + S(8), list.top + S(4), list.right - S(10), list.bottom - S(4)};
+    // Icon buttons overlaid on the map's top-right corner.
+    {
+        const bool expHov = IsHover(H_EXPAND, 0);
+        if (expHov || g.expandSettings) FillSolidRect(dc, L.expand, expHov ? kCtlHover : kRoseDim);
+        DrawChevron(dc, (L.expand.left + L.expand.right) / 2, (L.expand.top + L.expand.bottom) / 2,
+                    g.expandSettings, g.expandSettings ? kRoseSoft : (expHov ? kCtlTextOn : kCtlLabel));
+        AddHit(H_EXPAND, L.expand, 0, true);
+
+        const bool pinHov = IsHover(H_PIN, 0);
+        if (g.topmost) FillSolidRect(dc, L.pin, kRoseDim);
+        else if (pinHov) FillSolidRect(dc, L.pin, kCtlHover);
+        DrawPinIcon(dc, (L.pin.left + L.pin.right) / 2, (L.pin.top + L.pin.bottom) / 2,
+                    g.topmost ? kRoseSoft : (pinHov ? kCtlTextOn : kCtlLabel));
+        AddHit(H_PIN, L.pin, 0, true);
+
+        const bool closeHov = IsHover(H_CLOSE, 0);
+        if (closeHov) FillSolidRect(dc, L.close, RGB(0x4A, 0x1A, 0x2C));
+        DrawCloseIcon(dc, (L.close.left + L.close.right) / 2, (L.close.top + L.close.bottom) / 2,
+                      closeHov ? kTextPrimary : kCtlLabel);
+        AddHit(H_CLOSE, L.close, 0, true);
+    }
+
+    RECT inner{list.left + S(8), list.top + S(RADAR_STRIP_H), list.right - S(10), list.bottom - S(4)};
+    RECT msgR{list.left, list.top + S(RADAR_STRIP_H), list.right, list.bottom};
     const int rowH = S(RADAR_ROW_H);
     const int vis = RADAR_ROWS;
     const int total = static_cast<int>(g.rows.size());
@@ -627,7 +671,7 @@ void DrawRadar(HDC dc, const Layout& L) {
         else if (!g.snap.realmWriteAllowed) msg = L"共享 / 联机模式 · 雷达不可用";
         else if (!g.snap.shortcuts) msg = L"雷达初始化中…";
         else msg = L"120 米内没有捷径";
-        DrawText1(dc, msg, list, g.fSmall, kCtlLabel, DT_CENTER);
+        DrawText1(dc, msg, msgR, g.fSmall, kCtlLabel, DT_CENTER);
     } else {
         const int saved = SaveDC(dc);
         IntersectClipRect(dc, inner.left, inner.top, inner.right, inner.bottom);
@@ -652,7 +696,7 @@ void DrawRadar(HDC dc, const Layout& L) {
 
         if (total > vis) {
             const int trackX = list.right - S(6);
-            const int trackTop = list.top + S(6), trackBot = list.bottom - S(6);
+            const int trackTop = list.top + S(RADAR_STRIP_H), trackBot = list.bottom - S(4);
             FillSolidRect(dc, RECT{trackX, trackTop, trackX + S(2), trackBot}, kCtlSelDim);
             const int thumbH = std::max(S(14), (trackBot - trackTop) * vis / total);
             const int maxScroll = total - vis;
@@ -673,60 +717,16 @@ void DrawRadar(HDC dc, const Layout& L) {
 
 // ------------------------------------------------------------------ paint
 void PaintAll(HDC dc, const RECT& cr) {
-    const int W = cr.right - cr.left;
     g.hits.clear();
 
     FillSolidRect(dc, cr, kBgWindow);
     const Layout L = ComputeLayout();
 
-    // -------- Title bar (also the window drag strip)
-    {
-        COLORREF dot = kCtlTextOff;
-        if (g.snap.connected) {
-            if (g.snap.inWorld) dot = g.snap.realmWriteAllowed ? kAccentSage : kAccentAmber;
-            else dot = kAccentAmber;
-        }
-        const int dx = S(16), dy = S(15), half = S(3);
-        FillSolidRect(dc, RECT{dx - half, dy - half, dx + half, dy + half}, dot);
-
-        RECT trc{S(25), 0, L.expand.left - S(4), S(TITLE_H)};
-        DrawText1(dc, L"NRFW 精简版", trc, g.fTitle, kTextPrimary, DT_LEFT);
-
-        const bool expHov = IsHover(H_EXPAND, 0);
-        if (expHov) FillSolidRect(dc, L.expand, kCtlHover);
-        const int ecx = (L.expand.left + L.expand.right) / 2;
-        const int ecy = (L.expand.top + L.expand.bottom) / 2;
-        DrawChevron(dc, ecx, ecy, g.expandSettings,
-                    g.expandSettings ? kRoseSoft : (expHov ? kCtlTextOn : kCtlLabel));
-        AddHit(H_EXPAND, L.expand, 0, true);
-
-        const bool pinHov = IsHover(H_PIN, 0);
-        FillSolidRect(dc, L.pin, g.topmost ? kRoseDim : (pinHov ? kCtlHover : kBgWindow));
-        DrawText1(dc, g.topmost ? L"已置顶" : L"置顶", L.pin, g.fSmall,
-                  g.topmost ? kRoseSoft : (pinHov ? kCtlTextOn : kCtlLabel), DT_CENTER);
-        AddHit(H_PIN, L.pin, 0, true);
-
-        const bool closeHov = IsHover(H_CLOSE, 0);
-        if (closeHov) FillSolidRect(dc, L.close, RGB(0x4A, 0x1A, 0x2C));
-        DrawText1(dc, L"×", L.close, g.fTitle, closeHov ? kTextPrimary : kCtlLabel, DT_CENTER);
-        AddHit(H_CLOSE, L.close, 0, true);
-
-        DrawHairline(dc, 0, W, L.title.bottom - S(1));
-    }
-
-    // -------- Radar (the only content visible at rest)
+    // Radar fills the window; its top-right corner carries the icon buttons.
     DrawRadar(dc, L);
 
-    // -------- Single settings drawer
+    // Single settings drawer, opened by the chevron in the map corner.
     if (g.expandSettings) DrawSettings(dc, L.content);
-
-    // -------- Footer (attribution stays visible at all times)
-    {
-        RECT fr = L.footer;
-        DrawText1(dc, L"MoonKnight (Venompool888) · 免费 · 严禁倒卖", fr, g.fTiny, kCtlTextDim, DT_LEFT);
-        RECT vr{fr.right - S(44), fr.top, fr.right, fr.bottom};
-        DrawText1(dc, L"v0.4.6", vr, g.fTiny, kCtlTextDim, DT_RIGHT);
-    }
 
     // Square 1px outline keeps the frameless popup readable over game scenes.
     HBRUSH frame = CreateSolidBrush(RGB(0x2A, 0x28, 0x2A));
@@ -1025,7 +1025,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     const int initW = MulDiv(WIN_W, static_cast<int>(sysDpi), 96);
     const int initH = MulDiv(ComputeLayout().totalH, static_cast<int>(sysDpi), 96);
     HWND hwnd = CreateWindowExW(WS_EX_APPWINDOW, wc.lpszClassName,
-                                L"NRFW 精简版 v0.4.6 · 捷径雷达",
+                                L"NRFW 精简版 v0.4.6 · MoonKnight (Venompool888) · 免费 · 严禁倒卖",
                                 WS_POPUP, CW_USEDEFAULT, CW_USEDEFAULT, initW, initH,
                                 nullptr, nullptr, hInst, nullptr);
     if (!hwnd) return 1;
