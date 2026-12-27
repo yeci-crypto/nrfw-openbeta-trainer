@@ -41,23 +41,44 @@ constexpr int RADAR_ROW_H = 21;
 constexpr int RADAR_STRIP_H = 32; // icon button strip inside the map's top-right
 constexpr int RADAR_H = RADAR_STRIP_H + RADAR_ROWS * RADAR_ROW_H + 4;
 constexpr int COMBAT_H = 152;
-constexpr int WORLD_H = 142;
+constexpr int WORLD_H = 134;
 constexpr int CONTENT_H = COMBAT_H + WORLD_H;
 constexpr int kNoPos = -100000;
+constexpr int kTimePresetCount = 5;
+constexpr int kWeatherChoiceCount = 5;
+
+// Fixed five-step time and weather choices.
+inline constexpr const wchar_t* kTimePresetZh[kTimePresetCount] = {L"系统", L"清晨", L"中午", L"黄昏", L"午夜"};
+inline constexpr float kTimePresetHours[kTimePresetCount] = {0.0f, 6.0f, 12.0f, 18.0f, 0.0f};
+inline constexpr const wchar_t* kWeatherChoiceZh[kWeatherChoiceCount] = {L"系统", L"晴朗", L"小雨", L"雷暴", L"暴雨"};
+inline constexpr int kWeatherChoicePreset[kWeatherChoiceCount] = {0, 1, 2, 3, 7}; // index in kWeatherPresets
+
+int WeatherChoiceIndex(int preset) noexcept {
+    for (int i = 0; i < kWeatherChoiceCount; ++i) {
+        if (kWeatherChoicePreset[i] == preset) return i;
+    }
+    return 0;
+}
+bool IsWeatherChoicePreset(int preset) noexcept {
+    for (int i = 0; i < kWeatherChoiceCount; ++i) {
+        if (kWeatherChoicePreset[i] == preset) return true;
+    }
+    return false;
+}
 
 // ------------------------------------------------------- flat square palette
-constexpr COLORREF kRose       = RGB(0xF9, 0x18, 0x80); // highlight / active
-constexpr COLORREF kRoseSoft   = RGB(0xFF, 0x55, 0xA4); // rose on dark text
-constexpr COLORREF kRoseDim    = RGB(0x5C, 0x0E, 0x34); // rose fill (pressed pin)
+constexpr COLORREF kAccent     = RGB(0xFF, 0x5A, 0x1F); // bright orange-red highlight
+constexpr COLORREF kAccentInk  = RGB(0x1A, 0x12, 0x0E); // text on accent fill
+constexpr COLORREF kAccentDim  = RGB(0x4A, 0x22, 0x14); // disabled accent fill
 constexpr COLORREF kCtlWell    = RGB(0x1F, 0x1E, 0x20); // segmented container
 constexpr COLORREF kCtlHover   = RGB(0x2C, 0x2B, 0x2E); // hover wash
 constexpr COLORREF kCtlLabel   = RGB(0xA8, 0xA5, 0xA6); // idle option label
 constexpr COLORREF kCtlTextOn  = RGB(0xF5, 0xF3, 0xF3); // active label
 constexpr COLORREF kCtlTextOff = RGB(0x5A, 0x57, 0x58); // disabled label
-constexpr COLORREF kCtlTextDim = RGB(0x7A, 0x5C, 0x6B); // disabled selected label
-constexpr COLORREF kCtlSelDim  = RGB(0x3D, 0x1C, 0x2C); // disabled selected fill
+constexpr COLORREF kCtlTextDim = RGB(0x8A, 0x6A, 0x58); // disabled selected label
 constexpr COLORREF kSwitchOff  = RGB(0x34, 0x33, 0x35); // switch track (off)
 constexpr COLORREF kSwitchKnob = RGB(0xF5, 0xF3, 0xF3); // square switch knob
+constexpr COLORREF kScrollTrk  = RGB(0x35, 0x32, 0x33); // radar scrollbar track
 constexpr COLORREF kRadarWell  = RGB(0x19, 0x18, 0x1A); // radar surface
 
 enum HitId : int {
@@ -96,7 +117,7 @@ struct SlimConfig {
     int insight = 0;
     int gather = 0;
     int weatherPreset = 0;
-    float hour = 12.0f;
+    int timePreset = 0;
     int posX = kNoPos;
     int posY = kNoPos;
 };
@@ -116,11 +137,8 @@ struct App {
     bool expandSettings = false;
 
     std::vector<Hit> hits;
-    RECT timeTrack{};
     int hoverId = H_NONE;
     int hoverArg = 0;
-    bool draggingTime = false;
-    ULONGLONG lastTimeSendMs = 0;
     ULONGLONG lastRadarRefreshMs = 0;
 
     std::vector<RadarRow> rows;
@@ -159,18 +177,6 @@ int ReadInt(const std::wstring& text, const wchar_t* key, int fallback, int lo, 
     return static_cast<int>(v);
 }
 
-double ReadDouble(const std::wstring& text, const wchar_t* key, double fallback, double lo, double hi) {
-    const std::wstring needle = std::wstring(L"\"") + key + L"\"";
-    const size_t pos = text.find(needle);
-    if (pos == std::wstring::npos) return fallback;
-    const size_t colon = text.find(L':', pos + needle.size());
-    if (colon == std::wstring::npos) return fallback;
-    wchar_t* end = nullptr;
-    const double v = wcstod(text.c_str() + colon + 1, &end);
-    if (end == text.c_str() + colon + 1 || !std::isfinite(v) || v < lo || v > hi) return fallback;
-    return v;
-}
-
 void LoadConfig() {
     FILE* f = nullptr;
     if (_wfopen_s(&f, ConfigPath().c_str(), L"rb") != 0 || !f) return;
@@ -187,7 +193,8 @@ void LoadConfig() {
     g.cfg.insight = ReadInt(text, L"insight", 0, 0, static_cast<int>(slim::kLevelCount) - 1);
     g.cfg.gather = ReadInt(text, L"gather", 0, 0, static_cast<int>(slim::kLevelCount) - 1);
     g.cfg.weatherPreset = ReadInt(text, L"weatherPreset", 0, 0, static_cast<int>(std::size(kWeatherPresets)) - 1);
-    g.cfg.hour = static_cast<float>(ReadDouble(text, L"hour", 12.0, 0.0, 24.0));
+    if (!IsWeatherChoicePreset(g.cfg.weatherPreset)) g.cfg.weatherPreset = 0;
+    g.cfg.timePreset = ReadInt(text, L"timePreset", 0, 0, kTimePresetCount - 1);
     g.cfg.posX = ReadInt(text, L"posX", kNoPos, -32000, 32000);
     g.cfg.posY = ReadInt(text, L"posY", kNoPos, -32000, 32000);
 }
@@ -196,9 +203,9 @@ void SaveConfig() {
     char buf[640];
     const int n = std::snprintf(buf, sizeof(buf),
         "{\n  \"lockHp\": %d,\n  \"parry\": %d,\n  \"exp\": %d,\n  \"insight\": %d,\n  \"gather\": %d,\n"
-        "  \"weatherPreset\": %d,\n  \"hour\": %.2f,\n  \"posX\": %d,\n  \"posY\": %d\n}\n",
+        "  \"weatherPreset\": %d,\n  \"timePreset\": %d,\n  \"posX\": %d,\n  \"posY\": %d\n}\n",
         g.cfg.lockHp ? 1 : 0, g.cfg.parry, g.cfg.exp, g.cfg.insight, g.cfg.gather,
-        g.cfg.weatherPreset, static_cast<double>(g.cfg.hour), g.cfg.posX, g.cfg.posY);
+        g.cfg.weatherPreset, g.cfg.timePreset, g.cfg.posX, g.cfg.posY);
     if (n <= 0) return;
     FILE* f = nullptr;
     if (_wfopen_s(&f, ConfigPath().c_str(), L"wb") != 0 || !f) return;
@@ -320,8 +327,9 @@ void SendSlimMerits(const LiveSnapshot& s) {
     if (s.realmWriteAllowed && s.weather.available && s.weather.writable && g.weatherAppliedRev != rev) {
         if (g.engine->RequestSetWeatherPreset(rev, g.cfg.weatherPreset)) g.weatherAppliedRev = rev;
     }
-    if (s.realmWriteAllowed && s.realmTime.available && s.realmTime.writable && g.timeAppliedRev != rev) {
-        if (g.engine->RequestSetTimeOfDayHour(rev, g.cfg.hour)) g.timeAppliedRev = rev;
+    if (g.cfg.timePreset >= 1 && s.realmWriteAllowed && s.realmTime.available && s.realmTime.writable &&
+        g.timeAppliedRev != rev) {
+        if (g.engine->RequestSetTimeOfDayHour(rev, kTimePresetHours[g.cfg.timePreset])) g.timeAppliedRev = rev;
     }
 }
 
@@ -391,7 +399,7 @@ void PlaceWindowInitially() {
 
 // ------------------------------------------------------------- control art
 void DrawSwitch(HDC dc, const RECT& rc, bool on, bool enabled) {
-    const COLORREF track = on ? (enabled ? kRose : kCtlSelDim)
+    const COLORREF track = on ? (enabled ? kAccent : kAccentDim)
                               : (enabled ? kSwitchOff : RGB(0x27, 0x26, 0x28));
     FillSolidRect(dc, rc, track);
     const int inset = S(3);
@@ -423,54 +431,34 @@ void DrawSegmented(HDC dc, const RECT& box, const std::vector<std::wstring>& lab
         const RECT cell = SegCellRect(box, i, cols, n);
         const bool sel = (i == selected);
         const bool hov = enabled && !sel && hoverIdx == i;
-        if (sel) FillSolidRect(dc, cell, enabled ? kRose : kCtlSelDim);
+        if (sel) FillSolidRect(dc, cell, enabled ? kAccent : kAccentDim);
         else if (hov) FillSolidRect(dc, cell, kCtlHover);
         COLORREF tc = kCtlLabel;
         if (!enabled) tc = sel ? kCtlTextDim : kCtlTextOff;
-        else if (sel || hov) tc = kCtlTextOn;
+        else if (sel) tc = kAccentInk;
+        else if (hov) tc = kCtlTextOn;
         DrawText1(dc, labels[i], cell, g.fSmall, tc, DT_CENTER);
     }
 }
 
-void DrawChevron(HDC dc, int cx, int cy, bool up, COLORREF col) {
-    POINT p[3];
-    if (up) {
-        p[0] = {cx - S(4), cy + S(2)};
-        p[1] = {cx + S(4), cy + S(2)};
-        p[2] = {cx, cy - S(3)};
-    } else {
-        p[0] = {cx - S(4), cy - S(2)};
-        p[1] = {cx + S(4), cy - S(2)};
-        p[2] = {cx, cy + S(3)};
-    }
-    HBRUSH br = CreateSolidBrush(col);
-    HPEN pen = CreatePen(PS_SOLID, 1, col);
-    HGDIOBJ ob = SelectObject(dc, br);
-    HGDIOBJ op = SelectObject(dc, pen);
-    Polygon(dc, p, 3);
-    SelectObject(dc, ob);
-    SelectObject(dc, op);
-    DeleteObject(br);
-    DeleteObject(pen);
+void DrawBar(HDC dc, int cx, int cy, int len, int thick, COLORREF col) {
+    FillSolidRect(dc, RECT{cx - len / 2, cy - thick / 2, cx - len / 2 + len, cy - thick / 2 + thick}, col);
 }
 
+// Expand icon: plus (horizontal + vertical bar) when collapsed, a single horizontal bar when expanded.
+void DrawExpandIcon(HDC dc, int cx, int cy, bool expanded, COLORREF col) {
+    const int len = S(11), thick = std::max(1, S(2));
+    DrawBar(dc, cx, cy, len, thick, col);
+    if (!expanded) {
+        FillSolidRect(dc, RECT{cx - thick / 2, cy - len / 2, cx - thick / 2 + thick, cy - len / 2 + len}, col);
+    }
+}
+
+// Pin icon: one horizontal bar above, one horizontal bar below.
 void DrawPinIcon(HDC dc, int cx, int cy, COLORREF col) {
-    // Simple tack: flat cap, tapering body, short needle.
-    FillSolidRect(dc, RECT{cx - S(5), cy - S(6), cx + S(5), cy - S(4)}, col);
-    POINT body[4] = {
-        {cx - S(3), cy - S(4)}, {cx + S(3), cy - S(4)},
-        {cx + S(2), cy + S(1)}, {cx - S(2), cy + S(1)},
-    };
-    HBRUSH br = CreateSolidBrush(col);
-    HPEN pen = CreatePen(PS_SOLID, 1, col);
-    HGDIOBJ ob = SelectObject(dc, br);
-    HGDIOBJ op = SelectObject(dc, pen);
-    Polygon(dc, body, 4);
-    SelectObject(dc, ob);
-    SelectObject(dc, op);
-    DeleteObject(br);
-    DeleteObject(pen);
-    FillSolidRect(dc, RECT{cx - S(1), cy + S(1), cx + S(1), cy + S(6)}, col);
+    const int len = S(11), thick = std::max(1, S(2));
+    DrawBar(dc, cx, cy - S(3), len, thick, col);
+    DrawBar(dc, cx, cy + S(3), len, thick, col);
 }
 
 void DrawCloseIcon(HDC dc, int cx, int cy, COLORREF col) {
@@ -544,7 +532,7 @@ void DrawWorldBlock(HDC dc, const RECT& c) {
     const int left = c.left, right = c.right;
     int y = c.top + S(4);
 
-    // Weather grid (4 columns x 2 rows)
+    // Weather: five choices in one row.
     {
         RECT lrc{left + S(4), y, right, y + S(16)};
         DrawText1(dc, L"天气", lrc, g.fSmall, kCtlLabel, DT_LEFT);
@@ -553,53 +541,35 @@ void DrawWorldBlock(HDC dc, const RECT& c) {
     const bool weatherOk = g.snap.inWorld && g.snap.realmWriteAllowed &&
                            g.snap.weather.available && g.snap.weather.writable;
     {
-        const int count = static_cast<int>(std::size(kWeatherPresets));
-        const RECT box{left, y, right, y + S(52)};
         std::vector<std::wstring> labels;
-        labels.reserve(static_cast<size_t>(count));
-        for (int i = 0; i < count; ++i) labels.push_back(kWeatherPresets[i].zh);
-        DrawSegmented(dc, box, labels, g.cfg.weatherPreset,
-                      g.hoverId == H_WEATHER ? g.hoverArg : -1, weatherOk, 4);
-        for (int i = 0; i < count; ++i) {
-            AddHit(H_WEATHER, SegCellRect(box, i, 4, count), i, weatherOk);
+        for (int i = 0; i < kWeatherChoiceCount; ++i) labels.emplace_back(kWeatherChoiceZh[i]);
+        const RECT box{left, y, right, y + S(26)};
+        DrawSegmented(dc, box, labels, WeatherChoiceIndex(g.cfg.weatherPreset),
+                      g.hoverId == H_WEATHER ? g.hoverArg : -1, weatherOk, kWeatherChoiceCount);
+        for (int i = 0; i < kWeatherChoiceCount; ++i) {
+            AddHit(H_WEATHER, SegCellRect(box, i, kWeatherChoiceCount, kWeatherChoiceCount), i, weatherOk);
         }
-        y += S(52) + S(6);
+        y += S(26) + S(6);
     }
 
-    // Time slider
+    // Time: five presets in one row.
     const bool timeOk = g.snap.inWorld && g.snap.realmWriteAllowed &&
                         g.snap.realmTime.available && g.snap.realmTime.writable;
     {
-        const int rowH = S(28);
-        RECT lrc{left + S(4), y, left + S(38), y + rowH};
-        DrawText1(dc, L"时间", lrc, g.fBody, timeOk ? kCtlLabel : kCtlTextOff, DT_LEFT);
-
-        const int tx0 = left + S(42), tx1 = right - S(48);
-        const int ty = y + rowH / 2;
-        RECT trk{tx0, ty - S(2), tx1, ty + S(2)};
-        g.timeTrack = trk;
-        const float frac = std::clamp(g.cfg.hour / 24.0f, 0.0f, 0.999f);
-        FillSolidRect(dc, trk, timeOk ? kSwitchOff : RGB(0x27, 0x26, 0x28));
-        const int thumbX = tx0 + static_cast<int>((tx1 - tx0 - 1) * frac);
-        if (thumbX > tx0 + S(1)) {
-            RECT fill{tx0, trk.top, thumbX, trk.bottom};
-            FillSolidRect(dc, fill, timeOk ? kRose : kCtlSelDim);
+        RECT lrc{left + S(4), y, right, y + S(16)};
+        DrawText1(dc, L"时间", lrc, g.fSmall, kCtlLabel, DT_LEFT);
+        y += S(16) + S(2);
+    }
+    {
+        std::vector<std::wstring> labels;
+        for (int i = 0; i < kTimePresetCount; ++i) labels.emplace_back(kTimePresetZh[i]);
+        const RECT box{left, y, right, y + S(26)};
+        DrawSegmented(dc, box, labels, std::clamp(g.cfg.timePreset, 0, kTimePresetCount - 1),
+                      g.hoverId == H_TIME ? g.hoverArg : -1, timeOk, kTimePresetCount);
+        for (int i = 0; i < kTimePresetCount; ++i) {
+            AddHit(H_TIME, SegCellRect(box, i, kTimePresetCount, kTimePresetCount), i, timeOk);
         }
-        const int hs = S(5);
-        FillSolidRect(dc, RECT{thumbX - hs, ty - hs, thumbX + hs, ty + hs},
-                      timeOk ? kSwitchKnob : RGB(0x7E, 0x79, 0x7A));
-
-        wchar_t hb[32]{};
-        int hh = static_cast<int>(g.cfg.hour);
-        int mm = static_cast<int>((g.cfg.hour - hh) * 60.0f + 0.5f);
-        if (mm >= 60) { mm = 0; hh = (hh + 1) % 24; }
-        if (hh >= 24) hh = 23;
-        swprintf(hb, 32, L"%02d:%02d", hh, mm);
-        RECT valRc{right - S(42), y, right, y + rowH};
-        DrawText1(dc, hb, valRc, g.fMono, timeOk ? kCtlTextOn : kCtlTextDim, DT_RIGHT);
-
-        AddHit(H_TIME, RECT{left + S(36), y, right - S(40), y + rowH}, 0, timeOk);
-        y += rowH + S(6);
+        y += S(26) + S(6);
     }
 
     // Restock button
@@ -610,7 +580,7 @@ void DrawWorldBlock(HDC dc, const RECT& c) {
         const bool hov = IsHover(H_RESTOCK, 0);
         COLORREF fill = kCtlWell, tc = kCtlTextOff;
         if (restockOk) {
-            fill = hov ? kCtlHover : kCtlSelDim;
+            fill = hov ? kCtlHover : kCtlWell;
             tc = hov ? kCtlTextOn : kCtlLabel;
         }
         FillSolidRect(dc, btn, fill);
@@ -635,25 +605,26 @@ void DrawRadar(HDC dc, const Layout& L) {
         DeleteObject(brd);
     }
 
-    // Icon buttons overlaid on the map's top-right corner.
+    // Icon buttons overlaid on the map's top-right corner (neutral, no accent).
     {
         const bool expHov = IsHover(H_EXPAND, 0);
-        if (expHov || g.expandSettings) FillSolidRect(dc, L.expand, expHov ? kCtlHover : kRoseDim);
-        DrawChevron(dc, (L.expand.left + L.expand.right) / 2, (L.expand.top + L.expand.bottom) / 2,
-                    g.expandSettings, g.expandSettings ? kRoseSoft : (expHov ? kCtlTextOn : kCtlLabel));
+        const bool expLit = expHov || g.expandSettings;
+        if (expLit) FillSolidRect(dc, L.expand, kCtlHover);
+        DrawExpandIcon(dc, (L.expand.left + L.expand.right) / 2, (L.expand.top + L.expand.bottom) / 2,
+                       g.expandSettings, expLit ? kCtlTextOn : kCtlLabel);
         AddHit(H_EXPAND, L.expand, 0, true);
 
         const bool pinHov = IsHover(H_PIN, 0);
-        if (g.topmost) FillSolidRect(dc, L.pin, kRoseDim);
-        else if (pinHov) FillSolidRect(dc, L.pin, kCtlHover);
+        const bool pinLit = pinHov || g.topmost;
+        if (pinLit) FillSolidRect(dc, L.pin, kCtlHover);
         DrawPinIcon(dc, (L.pin.left + L.pin.right) / 2, (L.pin.top + L.pin.bottom) / 2,
-                    g.topmost ? kRoseSoft : (pinHov ? kCtlTextOn : kCtlLabel));
+                    pinLit ? kCtlTextOn : kCtlLabel);
         AddHit(H_PIN, L.pin, 0, true);
 
         const bool closeHov = IsHover(H_CLOSE, 0);
-        if (closeHov) FillSolidRect(dc, L.close, RGB(0x4A, 0x1A, 0x2C));
+        if (closeHov) FillSolidRect(dc, L.close, kCtlHover);
         DrawCloseIcon(dc, (L.close.left + L.close.right) / 2, (L.close.top + L.close.bottom) / 2,
-                      closeHov ? kTextPrimary : kCtlLabel);
+                      closeHov ? kCtlTextOn : kCtlLabel);
         AddHit(H_CLOSE, L.close, 0, true);
     }
 
@@ -684,7 +655,7 @@ void DrawRadar(HDC dc, const Layout& L) {
             const RECT row{inner.left, ry, inner.right, ry + rowH};
             wchar_t db[32]{};
             swprintf(db, 32, L"%.1fm", static_cast<double>(r.dist));
-            DrawText1(dc, db, RECT{row.left, ry, row.left + S(44), ry + rowH}, g.fMono, kRoseSoft, DT_LEFT);
+            DrawText1(dc, db, RECT{row.left, ry, row.left + S(44), ry + rowH}, g.fMono, kAccent, DT_LEFT);
             DrawText1(dc, r.dir, RECT{row.left + S(46), ry, row.left + S(66), ry + rowH}, g.fSmall, kCtlLabel, DT_LEFT);
             DrawText1(dc, r.desc, RECT{row.left + S(68), ry, row.left + rowW - S(42), ry + rowH},
                       g.fBody, kTextPrimary, DT_LEFT | DT_END_ELLIPSIS);
@@ -697,11 +668,11 @@ void DrawRadar(HDC dc, const Layout& L) {
         if (total > vis) {
             const int trackX = list.right - S(6);
             const int trackTop = list.top + S(RADAR_STRIP_H), trackBot = list.bottom - S(4);
-            FillSolidRect(dc, RECT{trackX, trackTop, trackX + S(2), trackBot}, kCtlSelDim);
+            FillSolidRect(dc, RECT{trackX, trackTop, trackX + S(2), trackBot}, kScrollTrk);
             const int thumbH = std::max(S(14), (trackBot - trackTop) * vis / total);
             const int maxScroll = total - vis;
             const int thumbY = trackTop + (trackBot - trackTop - thumbH) * g.radarScroll / std::max(1, maxScroll);
-            FillSolidRect(dc, RECT{trackX, thumbY, trackX + S(2), thumbY + thumbH}, kRose);
+            FillSolidRect(dc, RECT{trackX, thumbY, trackX + S(2), thumbY + thumbH}, kAccent);
         }
     }
 
@@ -725,7 +696,7 @@ void PaintAll(HDC dc, const RECT& cr) {
     // Radar fills the window; its top-right corner carries the icon buttons.
     DrawRadar(dc, L);
 
-    // Single settings drawer, opened by the chevron in the map corner.
+    // Single settings drawer, opened by the plus icon in the map corner.
     if (g.expandSettings) DrawSettings(dc, L.content);
 
     // Square 1px outline keeps the frameless popup readable over game scenes.
@@ -735,21 +706,6 @@ void PaintAll(HDC dc, const RECT& cr) {
 }
 
 // ------------------------------------------------------------------ actions
-void ApplySliderFromCursor(int cx) {
-    if (g.timeTrack.right <= g.timeTrack.left) return;
-    const float frac = std::clamp(static_cast<float>(cx - g.timeTrack.left) /
-                                  static_cast<float>(g.timeTrack.right - g.timeTrack.left), 0.0f, 0.999f);
-    g.cfg.hour = frac * 24.0f;
-    const auto snap = g.engine ? g.engine->GetSnapshot() : LiveSnapshot{};
-    if (snap.inWorld && snap.realmWriteAllowed && snap.realmTime.available && snap.realmTime.writable) {
-        const ULONGLONG now = GetTickCount64();
-        if (now - g.lastTimeSendMs >= 140) {
-            g.lastTimeSendMs = now;
-            if (g.engine->RequestSetTimeOfDayHour(snap.worldRevision, g.cfg.hour)) g.timeAppliedRev = snap.worldRevision;
-        }
-    }
-}
-
 void ToggleSettings() {
     g.expandSettings = !g.expandSettings;
     g.hoverId = H_NONE;
@@ -793,12 +749,18 @@ void Activate(int id, int arg) {
         SaveConfig();
         SendSlimMerits(snap);
     } else if (id == H_WEATHER) {
-        g.cfg.weatherPreset = std::clamp(arg, 0, static_cast<int>(std::size(kWeatherPresets)) - 1);
+        const int choice = std::clamp(arg, 0, kWeatherChoiceCount - 1);
+        g.cfg.weatherPreset = kWeatherChoicePreset[choice];
         SaveConfig();
         if (snap.inWorld && snap.realmWriteAllowed && snap.weather.available && snap.weather.writable) {
             if (g.engine->RequestSetWeatherPreset(snap.worldRevision, g.cfg.weatherPreset))
                 g.weatherAppliedRev = snap.worldRevision;
         }
+    } else if (id == H_TIME) {
+        g.cfg.timePreset = std::clamp(arg, 0, kTimePresetCount - 1);
+        g.timeAppliedRev = 0;
+        SaveConfig();
+        SendSlimMerits(snap);
     } else if (id == H_RESTOCK) {
         if (snap.inWorld && snap.realmWriteAllowed)
             g.engine->RequestRestockAllVendors(snap.worldRevision);
@@ -895,18 +857,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 1;
     case WM_MOUSEMOVE: {
         const int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
-        if (g.draggingTime) {
-            ApplySliderFromCursor(x);
-            InvalidateRect(hwnd, nullptr, FALSE);
-        } else {
-            RefreshHover(x, y);
-        }
+        RefreshHover(x, y);
         TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
         TrackMouseEvent(&tme);
         return 0;
     }
     case WM_MOUSELEAVE:
-        if (!g.draggingTime && g.hoverId != H_NONE) {
+        if (g.hoverId != H_NONE) {
             g.hoverId = H_NONE;
             g.hoverArg = 0;
             InvalidateRect(hwnd, nullptr, FALSE);
@@ -917,7 +874,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             POINT pt{};
             GetCursorPos(&pt);
             ScreenToClient(hwnd, &pt);
-            if (g.draggingTime || HitTest(pt.x, pt.y) != H_NONE) {
+            if (HitTest(pt.x, pt.y) != H_NONE) {
                 SetCursor(LoadCursorW(nullptr, IDC_HAND));
                 return TRUE;
             }
@@ -931,13 +888,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         for (auto it = g.hits.rbegin(); it != g.hits.rend(); ++it) {
             if (x >= it->rc.left && x < it->rc.right && y >= it->rc.top && y < it->rc.bottom) {
                 if (!it->enabled) return 0;
-                if (it->id == H_TIME) {
-                    g.draggingTime = true;
-                    SetCapture(hwnd);
-                    ApplySliderFromCursor(x);
-                    InvalidateRect(hwnd, nullptr, FALSE);
-                    return 0;
-                }
                 Activate(it->id, it->arg);
                 return 0;
             }
@@ -947,26 +897,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
         return 0;
     }
-    case WM_LBUTTONUP:
-        if (g.draggingTime) {
-            POINT pt{};
-            GetCursorPos(&pt);
-            ScreenToClient(hwnd, &pt);
-            g.lastTimeSendMs = 0;
-            ApplySliderFromCursor(pt.x);
-            g.draggingTime = false;
-            ReleaseCapture();
-            SaveConfig();
-            InvalidateRect(hwnd, nullptr, FALSE);
-        }
-        return 0;
-    case WM_CAPTURECHANGED:
-        if (g.draggingTime) {
-            g.draggingTime = false;
-            SaveConfig();
-            InvalidateRect(hwnd, nullptr, FALSE);
-        }
-        return 0;
     case WM_EXITSIZEMOVE: {
         RECT wr{};
         if (GetWindowRect(hwnd, &wr)) {
