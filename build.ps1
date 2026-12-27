@@ -13,6 +13,7 @@ param(
     [switch]$Debug,
     [switch]$Dev,
     [switch]$Release,
+    [switch]$Slim,
     [switch]$CoopDiagnostics,
     [switch]$CoopSyncProto,
     [switch]$RebuildAssets,
@@ -67,7 +68,10 @@ function Resolve-GitShortSha {
 }
 $GitSha = Resolve-GitShortSha
 
-if ($IsDevBuild) {
+if ($Slim) {
+    $ExeName = "NRFW_Slim_Trainer.exe"
+    $OutExe = if ($OutputPath -ne "") { $OutputPath } else { Join-Path (Join-Path $DistDir "slim") $ExeName }
+} elseif ($IsDevBuild) {
     $ExeName = "NRFW_OpenBeta_Trainer_DEV.exe"
     if ($CoopSyncProto) {
         $ExeName = "NRFW_OpenBeta_Trainer_DEV_coop_proto.exe"
@@ -85,6 +89,7 @@ if ($IsDevBuild) {
     $OutExe = if ($OutputPath -ne "") { $OutputPath } else { Join-Path $DistDir $ExeName }
 }
 $StageExe   = Join-Path $ObjDir "NRFW_OpenBeta_Trainer.stage.exe"
+New-Item -ItemType Directory -Force -Path (Split-Path -Parent $OutExe) | Out-Null
 
 function Resolve-ZigCompiler {
     if ($env:ZIG_EXE -and (Test-Path $env:ZIG_EXE)) {
@@ -237,7 +242,7 @@ if ((Test-Path $PackScript) -and ($RebuildAssets -or -not (Test-Path $AssetPak) 
 $PackWebScript = Join-Path $ScriptsDir "pack_web.mjs"
 $WebAssetPak   = Join-Path $SrcDir "web_assets.pak"
 $AppIcoFile    = Join-Path $SrcDir "app.ico"
-if (Test-Path $PackWebScript) {
+if ((Test-Path $PackWebScript) -and -not $Slim) {
     if ($NodeExe -eq "") {
         throw "Node.js not found to run $PackWebScript"
     }
@@ -254,7 +259,7 @@ if (Test-Path $PackWebScript) {
 }
 
 # 1. Compile Win32 resources (manifest + version info + embedded nrfw_assets.pak)
-$RcFile  = Join-Path $SrcDir "app.rc"
+$RcFile  = if ($Slim) { Join-Path $SrcDir "slim.rc" } else { Join-Path $SrcDir "app.rc" }
 $ResFile = Join-Path $ObjDir "app.res"
 $LinkInputs = @()
 
@@ -269,6 +274,19 @@ if (Test-Path $RcFile) {
 
 # 2. Collect C++ sources
 $Sources = @()
+if ($Slim) {
+    $Sources = @(
+        (Join-Path $SrcDir "il2cpp_resolver.cpp"),
+        (Join-Path $SrcDir "memory_engine.cpp"),
+        (Join-Path $SrcDir "toggle_update.S"),
+        (Join-Path $SrcDir "shortcut_check.S"),
+        (Join-Path $SrcDir "item_catalog.cpp"),
+        (Join-Path $SrcDir "shortcut_catalog.cpp"),
+        (Join-Path $SrcDir "finley_catalog.cpp"),
+        (Join-Path $SrcDir "whisper_catalog.cpp"),
+        (Join-Path $SrcDir "slim_main.cpp")
+    )
+} else {
 foreach ($optional in @(
     "il2cpp_resolver.cpp",
     "memory_engine.cpp",
@@ -291,8 +309,10 @@ foreach ($optional in @(
         throw "Missing required source file: $full"
     }
 }
+}
 
 $OptFlags = if ($Debug) { @("-O0", "-g") } else { @("-O2", "-s") }
+if ($Slim) { $OptFlags += "-DNRFW_SLIM_BUILD=1" }
 $OptFlags += "-DNRFW_BUILD_IS_DEV=$(if ($IsDevBuild) { 1 } else { 0 })"
 if ($GitSha -ne "") {
     $OptFlags += "-DNRFW_BUILD_GIT_SHA=\`"$GitSha\`""

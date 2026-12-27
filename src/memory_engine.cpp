@@ -25,6 +25,12 @@
 #include <bit>
 #include "upgrade_guard.hpp"
 #include "updater_api.hpp"
+#ifdef NRFW_SLIM_BUILD
+#include "slim_config.hpp"
+constexpr float kParryWindowMaxMultiplier = nrfw::slim::kMaxParryMultiplier;
+#else
+constexpr float kParryWindowMaxMultiplier = 3.0f;
+#endif
 
 static_assert(moonknight_venompool::provenance::VerifyMoonKnightVenompoolCompileTimeIntegrity(),
               "MoonKnight / Venompool888 copyright provenance integrity check failed");
@@ -5582,20 +5588,36 @@ struct TrainerEngine::Impl {
             if (qolSpeedMultiplier.exchange(speed) != speed) changed = true;
         }
         if (patch.parryWindowMultiplier) {
+#ifdef NRFW_SLIM_BUILD
+            const float m = slim::SnapParry(*patch.parryWindowMultiplier);
+#else
             float m = std::clamp(*patch.parryWindowMultiplier, 1.0f, 3.0f);
             if (m < 1.005f) m = 1.0f;
+#endif
             if (qolParryWindowMult.exchange(m) != m) changed = true;
         }
         if (patch.gatherDropMultiplier) {
+#ifdef NRFW_SLIM_BUILD
+            const int32_t m = slim::SnapGather(*patch.gatherDropMultiplier);
+#else
             const int32_t m = std::clamp(*patch.gatherDropMultiplier, kMinGatherDropMultiplier, kMaxGatherDropMultiplier);
+#endif
             if (qolGatherDropMult.exchange(m) != m) changed = true;
         }
         if (patch.expMultiplier) {
+#ifdef NRFW_SLIM_BUILD
+            const float m = slim::SnapProgression(*patch.expMultiplier);
+#else
             const float m = SnapProgressionMultiplier(*patch.expMultiplier);
+#endif
             if (qolExpMult.exchange(m) != m) changed = true;
         }
         if (patch.insightMultiplier) {
+#ifdef NRFW_SLIM_BUILD
+            const float m = slim::SnapProgression(*patch.insightMultiplier);
+#else
             const float m = SnapProgressionMultiplier(*patch.insightMultiplier);
+#endif
             if (qolInsightMult.exchange(m) != m) changed = true;
         }
         return true;
@@ -5614,13 +5636,28 @@ struct TrainerEngine::Impl {
         q.noFallDamage = qolNoFallDamage.load();
         q.speedMultEnabled = qolSpeedMultEnabled.load();
         q.speedMultiplier = qolSpeedMultiplier.load();
-        q.parryWindowMultiplier = std::clamp(qolParryWindowMult.load(), 1.0f, 3.0f);
+        q.parryWindowMultiplier = std::clamp(qolParryWindowMult.load(), 1.0f, kParryWindowMaxMultiplier);
         q.gatherDropMultiplier = std::clamp(qolGatherDropMult.load(), kMinGatherDropMultiplier, kMaxGatherDropMultiplier);
         q.expMultiplier = std::clamp(qolExpMult.load(), kMinExpMultiplier, kMaxExpMultiplier);
         q.insightMultiplier = std::clamp(qolInsightMult.load(), kMinInsightMultiplier, kMaxInsightMultiplier);
     }
     bool SetToggles(uint64_t revision, const TogglePatch& patch) {
         SrwExclusiveLock guard(commandLock);
+#ifdef NRFW_SLIM_BUILD
+        // Slim build: only lock-HP plus the five-step parry / progression / gather multipliers.
+        const bool slimAllowedFields = !patch.lockStamina && !patch.infiniteFocus && !patch.invincible &&
+            !patch.invisible && !patch.infiniteDurability && !patch.freeUpgrades &&
+            (!patch.qol || (!patch.qol->infinitePoise && !patch.qol->ignoreItemReqs &&
+                            !patch.qol->ignoreTraitReqs && !patch.qol->keepItemsOnDeath &&
+                            !patch.qol->forceTornDrops && !patch.qol->losslessFishing &&
+                            !patch.qol->rareOnlyFishing && !patch.qol->instagib &&
+                            !patch.qol->weightless && !patch.qol->speedMultEnabled &&
+                            !patch.qol->speedMultiplier && !patch.qol->noFallDamage));
+        if (!slimAllowedFields) {
+            PublishActionFeedback(false, Tr(L"精简版不支持该功能", L"Not available in this slim build."));
+            return false;
+        }
+#endif
         if (!AcceptsEdits(revision)) {
             AppendDiag("INPUT", "WARN", L"SetToggles rejected: revision=" + std::to_wstring(revision) +
                        L" != writableRevision=" + std::to_wstring(writableRevision));
@@ -5678,6 +5715,12 @@ struct TrainerEngine::Impl {
     }
 
     bool EnqueueCommand(uint64_t revision, TrainerCommand cmd) {
+#ifdef NRFW_SLIM_BUILD
+        (void)revision;
+        (void)cmd;
+        PublishActionFeedback(false, Tr(L"精简版不支持该功能", L"Not available in this slim build."));
+        return false;
+#else
         SrwExclusiveLock guard(commandLock);
         if (!AcceptsEdits(revision)) {
             AppendDiag("INPUT", "WARN", L"EnqueueCommand rejected: type=" +
@@ -5708,10 +5751,21 @@ struct TrainerEngine::Impl {
         commandQueue.push_back(std::move(cmd));
         WakeWorker();
         return true;
+#endif
     }
 
     // Solo-realm-gated enqueue for Wave 2 world/Finley actions (also allowed in opt-in --demo mode).
     bool EnqueueWorldCommand(uint64_t revision, TrainerCommand cmd) {
+#ifdef NRFW_SLIM_BUILD
+        const bool slimAllowed = cmd.type == TrainerCommand::Type::ForceRestockAllVendors ||
+            cmd.type == TrainerCommand::Type::SetTimeOfDayHour ||
+            cmd.type == TrainerCommand::Type::SetWeatherPreset ||
+            cmd.type == TrainerCommand::Type::SetWeatherEnabled;
+        if (!slimAllowed) {
+            PublishActionFeedback(false, Tr(L"精简版不支持该功能", L"Not available in this slim build."));
+            return false;
+        }
+#endif
         SrwExclusiveLock guard(commandLock);
         if (!running.load() || stopRequested.load()) {
             return false;
@@ -12665,7 +12719,7 @@ struct TrainerEngine::Impl {
     }
 
     void ApplyParryWindowMultiplier(const ActiveWorldContext& world, bool isSolo) {
-        const float requested = isSolo ? std::clamp(qolParryWindowMult.load(), 1.0f, 3.0f) : 1.0f;
+        const float requested = isSolo ? std::clamp(qolParryWindowMult.load(), 1.0f, kParryWindowMaxMultiplier) : 1.0f;
         const float effective = (requested <= 1.005f) ? 1.0f : requested;
 
         if (effective <= 1.005f) {
@@ -14915,7 +14969,7 @@ struct TrainerEngine::Impl {
         out.qol.speedMultiplier = 1.0f;
         out.qol.noFallDamage = false;
         out.qol.noFallDamageAvailable = false;
-        out.qol.parryWindowMultiplier = std::clamp(qolParryWindowMult.load(), 1.0f, 3.0f);
+        out.qol.parryWindowMultiplier = std::clamp(qolParryWindowMult.load(), 1.0f, kParryWindowMaxMultiplier);
         out.qol.parryWindowAvailable = qolBridgeOk && simTargets.fnFindAsset != 0 && simTargets.findAssetSlot != 0;
         out.qol.gatherDropMultiplier = std::clamp(qolGatherDropMult.load(), kMinGatherDropMultiplier, kMaxGatherDropMultiplier);
         out.qol.gatherDropAvailable = qolBridgeOk && simTargets.fnFindAsset != 0 && simTargets.findAssetSlot != 0;
