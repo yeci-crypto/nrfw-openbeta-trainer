@@ -657,6 +657,15 @@ void DrawRadar(HDC dc, const Layout& L) {
         AddHit(H_CLOSE, L.close, 0, true);
     }
 
+    // Transient feedback sits inline in the top strip (left of the corner icons),
+    // so it never covers a radar row or adds vertical space.
+    if (!g.snap.lastActionMessage.empty()) {
+        RECT trc{list.left + S(8), list.top, L.expand.left - S(6), list.top + S(RADAR_STRIP_H)};
+        DrawTextShadowed(dc, g.snap.lastActionMessage, trc, g.fSmall,
+                         g.snap.lastActionSuccess ? kAccentSage : kTextAlert,
+                         DT_LEFT | DT_END_ELLIPSIS);
+    }
+
     RECT inner{list.left + S(8), list.top + S(RADAR_STRIP_H), list.right - S(10), list.bottom};
     RECT msgR{list.left, list.top + S(RADAR_STRIP_H), list.right, list.bottom};
     const int rowH = S(RADAR_ROW_H);
@@ -691,15 +700,6 @@ void DrawRadar(HDC dc, const Layout& L) {
                              g.fSmall, scol, DT_RIGHT);
         }
         RestoreDC(dc, saved);
-    }
-
-    // Transient action feedback floats over the bottom of the map.
-    if (!g.snap.lastActionMessage.empty()) {
-        RECT pill{list.left + S(8), list.bottom - S(26), list.right - S(8), list.bottom - S(6)};
-        FillSolidRect(dc, pill, RGB(0x27, 0x25, 0x27));
-        RECT trc{pill.left + S(8), pill.top, pill.right - S(8), pill.bottom};
-        DrawText1(dc, g.snap.lastActionMessage, trc, g.fSmall,
-                  g.snap.lastActionSuccess ? kAccentSage : kTextAlert, DT_CENTER | DT_END_ELLIPSIS);
     }
 }
 
