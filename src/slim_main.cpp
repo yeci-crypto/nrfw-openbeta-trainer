@@ -39,7 +39,7 @@ constexpr int WIN_W = 300;
 constexpr int PAD = 12;
 constexpr int RADAR_ROWS = 6;
 constexpr int RADAR_ROW_H = 21;
-constexpr int RADAR_STRIP_H = 32; // icon button strip inside the map's top-right
+constexpr int RADAR_STRIP_H = 20; // short strip for the small corner icon buttons
 constexpr int RADAR_H = RADAR_STRIP_H + RADAR_ROWS * RADAR_ROW_H + 4;
 constexpr int COMBAT_H = 152;
 constexpr int WORLD_H = 134;
@@ -69,18 +69,17 @@ bool IsWeatherChoicePreset(int preset) noexcept {
 
 // ------------------------------------------------------- flat square palette
 constexpr COLORREF kAccent     = RGB(0xFF, 0x5A, 0x1F); // bright orange-red highlight
-constexpr COLORREF kAccentInk  = RGB(0x1A, 0x12, 0x0E); // text on accent fill
 constexpr COLORREF kAccentDim  = RGB(0x4A, 0x22, 0x14); // disabled accent fill
-constexpr COLORREF kCtlWell    = RGB(0x1F, 0x1E, 0x20); // segmented container
-constexpr COLORREF kCtlHover   = RGB(0x2C, 0x2B, 0x2E); // hover wash
-constexpr COLORREF kCtlLabel   = RGB(0xA8, 0xA5, 0xA6); // idle option label
-constexpr COLORREF kCtlTextOn  = RGB(0xF5, 0xF3, 0xF3); // active label
-constexpr COLORREF kCtlTextOff = RGB(0x5A, 0x57, 0x58); // disabled label
-constexpr COLORREF kCtlTextDim = RGB(0x8A, 0x6A, 0x58); // disabled selected label
-constexpr COLORREF kSwitchOff  = RGB(0x34, 0x33, 0x35); // switch track (off)
-constexpr COLORREF kSwitchKnob = RGB(0xF5, 0xF3, 0xF3); // square switch knob
-constexpr COLORREF kScrollTrk  = RGB(0x35, 0x32, 0x33); // radar scrollbar track
-constexpr COLORREF kRadarWell  = RGB(0x19, 0x18, 0x1A); // radar surface
+constexpr COLORREF kCtlWell    = RGB(0x24, 0x22, 0x24); // segmented container
+constexpr COLORREF kCtlHover   = RGB(0x2E, 0x2D, 0x30); // hover wash
+constexpr COLORREF kCtlLabel   = RGB(0xBC, 0xB9, 0xBA); // idle option label
+constexpr COLORREF kCtlTextOn  = RGB(0xFF, 0xFF, 0xFF); // active label
+constexpr COLORREF kCtlTextOff = RGB(0x8A, 0x87, 0x88); // disabled label
+constexpr COLORREF kCtlTextDim = RGB(0xB8, 0x96, 0x84); // disabled selected label
+constexpr COLORREF kSwitchOff  = RGB(0x3A, 0x39, 0x3B); // switch track (off)
+constexpr COLORREF kSwitchKnob = RGB(0xFF, 0xFF, 0xFF); // square switch knob
+constexpr COLORREF kScrollTrk  = RGB(0x3A, 0x37, 0x38); // radar scrollbar track
+constexpr COLORREF kRadarWell  = RGB(0x20, 0x1E, 0x20); // radar surface
 
 enum HitId : int {
     H_NONE = 0,
@@ -225,7 +224,7 @@ void CreateFonts() {
     DestroyFonts();
     auto mk = [](int px, int weight, const wchar_t* face) {
         return CreateFontW(-MulDiv(px, static_cast<int>(g.dpi), 96), 0, 0, 0, weight, FALSE, FALSE, FALSE,
-                           DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                           DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
                            DEFAULT_PITCH | FF_SWISS, face);
     };
     g.fBody = mk(12, FW_NORMAL, L"Microsoft YaHei UI");
@@ -348,9 +347,9 @@ Layout ComputeLayout() {
     Layout L{};
     L.radar = Sc(0, 0, WIN_W, RADAR_H);
 
-    // Three icon buttons live inside the map's top-right corner.
-    const int btn = 22, btnGap = 2, btnTop = 5;
-    const int closeR = WIN_W - 6, closeL = closeR - btn;
+    // Three small icon buttons live inside the map's top-right corner.
+    const int btn = 16, btnGap = 2, btnTop = 2;
+    const int closeR = WIN_W - 4, closeL = closeR - btn;
     L.close = Sc(closeL, btnTop, closeR, btnTop + btn);
     const int pinR = closeL - btnGap, pinL = pinR - btn;
     L.pin = Sc(pinL, btnTop, pinR, btnTop + btn);
@@ -436,8 +435,7 @@ void DrawSegmented(HDC dc, const RECT& box, const std::vector<std::wstring>& lab
         else if (hov) FillSolidRect(dc, cell, kCtlHover);
         COLORREF tc = kCtlLabel;
         if (!enabled) tc = sel ? kCtlTextDim : kCtlTextOff;
-        else if (sel) tc = kAccentInk;
-        else if (hov) tc = kCtlTextOn;
+        else if (sel || hov) tc = kCtlTextOn;
         DrawText1(dc, labels[i], cell, g.fSmall, tc, DT_CENTER);
     }
 }
@@ -448,7 +446,7 @@ void DrawBar(HDC dc, int cx, int cy, int len, int thick, COLORREF col) {
 
 // Expand icon: horizontal + vertical cross while collapsed, a single horizontal bar while expanded.
 void DrawExpandIcon(HDC dc, int cx, int cy, bool expanded, COLORREF col) {
-    const int len = S(11), thick = std::max(1, S(2));
+    const int len = S(9), thick = std::max(1, S(1));
     DrawBar(dc, cx, cy, len, thick, col);
     if (!expanded) {
         FillSolidRect(dc, RECT{cx - thick / 2, cy - len / 2, cx - thick / 2 + thick, cy - len / 2 + len}, col);
@@ -458,21 +456,21 @@ void DrawExpandIcon(HDC dc, int cx, int cy, bool expanded, COLORREF col) {
 // Pin icon reflects current state: 丅 (top bar + downward stem) when pinned/topmost,
 // 丄 (bottom bar + upward stem) when not topmost.
 void DrawPinIcon(HDC dc, int cx, int cy, bool pinned, COLORREF col) {
-    const int len = S(11), thick = std::max(1, S(2));
+    const int len = S(9), thick = std::max(1, S(1));
     const int stemHalf = std::max(1, S(1));
     if (pinned) {
-        const int barY = cy - S(4);
+        const int barY = cy - S(3);
         DrawBar(dc, cx, barY, len, thick, col);
-        FillSolidRect(dc, RECT{cx - stemHalf, barY, cx + stemHalf, cy + S(5)}, col);
+        FillSolidRect(dc, RECT{cx - stemHalf, barY, cx + stemHalf, cy + S(4)}, col);
     } else {
-        const int barY = cy + S(4);
+        const int barY = cy + S(3);
         DrawBar(dc, cx, barY, len, thick, col);
-        FillSolidRect(dc, RECT{cx - stemHalf, cy - S(5), cx + stemHalf, barY}, col);
+        FillSolidRect(dc, RECT{cx - stemHalf, cy - S(4), cx + stemHalf, barY}, col);
     }
 }
 
 void DrawCloseIcon(HDC dc, int cx, int cy, COLORREF col) {
-    const int r = S(4);
+    const int r = S(3);
     HPEN pen = CreatePen(PS_SOLID, std::max(1, S(1)), col);
     HGDIOBJ op = SelectObject(dc, pen);
     MoveToEx(dc, cx - r, cy - r, nullptr);
@@ -600,6 +598,8 @@ void DrawWorldBlock(HDC dc, const RECT& c) {
 }
 
 void DrawSettings(HDC dc, const RECT& c) {
+    // Translucent glass plate behind the whole drawer so labels stay readable over bright scenes.
+    FillSolidRect(dc, c, kRadarWell);
     const RECT combat{c.left, c.top, c.right, c.top + S(COMBAT_H)};
     const RECT world{c.left, c.top + S(COMBAT_H), c.right, c.bottom};
     DrawCombatBlock(dc, combat);
@@ -711,6 +711,64 @@ void PaintAll(HDC dc, const RECT& cr) {
     HBRUSH frame = CreateSolidBrush(RGB(0x2A, 0x28, 0x2A));
     FrameRect(dc, &cr, frame);
     DeleteObject(frame);
+}
+
+// ------------------------------------------------------------------ layered present
+// Renders the frame onto a 32-bit DIB and derives per-pixel alpha from brightness:
+// dark surfaces stay mostly transparent (game shows through), while text and icons
+// (bright pixels) stay fully opaque so readability is not affected.
+void Present() {
+    if (!g.hwnd) return;
+    RECT cr{};
+    GetClientRect(g.hwnd, &cr);
+    const int w = cr.right - cr.left, h = cr.bottom - cr.top;
+    if (w <= 0 || h <= 0) return;
+
+    HDC screen = GetDC(nullptr);
+    if (!screen) return;
+    HDC mem = CreateCompatibleDC(screen);
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h; // top-down
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP bmp = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!bmp || !bits) {
+        if (bmp) DeleteObject(bmp);
+        DeleteDC(mem);
+        ReleaseDC(nullptr, screen);
+        return;
+    }
+    HGDIOBJ old = SelectObject(mem, bmp);
+    PaintAll(mem, cr);
+
+    unsigned char* px = static_cast<unsigned char*>(bits);
+    const int count = w * h;
+    for (int i = 0; i < count; ++i) {
+        unsigned char* p = px + static_cast<size_t>(i) * 4;
+        int m = p[0];
+        if (p[1] > m) m = p[1];
+        if (p[2] > m) m = p[2];
+        int a = m * 4; // dark surfaces ~30-55% opaque; any text/mark (max channel >= 90) becomes fully opaque
+        if (a > 255) a = 255;
+        p[3] = static_cast<unsigned char>(a);
+    }
+
+    RECT wr{};
+    GetWindowRect(g.hwnd, &wr);
+    POINT dst{wr.left, wr.top};
+    POINT src{0, 0};
+    SIZE size{w, h};
+    BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+    UpdateLayeredWindow(g.hwnd, screen, &dst, &size, mem, &src, 0, &blend, ULW_ALPHA);
+
+    SelectObject(mem, old);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+    ReleaseDC(nullptr, screen);
 }
 
 // ------------------------------------------------------------------ actions
@@ -844,20 +902,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_PAINT: {
         PAINTSTRUCT ps{};
-        HDC dc = BeginPaint(hwnd, &ps);
-        RECT cr{};
-        GetClientRect(hwnd, &cr);
-        const int w = cr.right - cr.left, h = cr.bottom - cr.top;
-        if (w > 0 && h > 0) {
-            HDC mem = CreateCompatibleDC(dc);
-            HBITMAP bmp = CreateCompatibleBitmap(dc, w, h);
-            HGDIOBJ old = SelectObject(mem, bmp);
-            PaintAll(mem, cr);
-            BitBlt(dc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
-            SelectObject(mem, old);
-            DeleteObject(bmp);
-            DeleteDC(mem);
-        }
+        BeginPaint(hwnd, &ps);
+        Present();
         EndPaint(hwnd, &ps);
         return 0;
     }
@@ -962,7 +1008,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     const UINT sysDpi = GetDpiForSystem() ? GetDpiForSystem() : 96;
     const int initW = MulDiv(WIN_W, static_cast<int>(sysDpi), 96);
     const int initH = MulDiv(ComputeLayout().totalH, static_cast<int>(sysDpi), 96);
-    HWND hwnd = CreateWindowExW(WS_EX_APPWINDOW, wc.lpszClassName,
+    HWND hwnd = CreateWindowExW(WS_EX_APPWINDOW | WS_EX_LAYERED, wc.lpszClassName,
                                 L"NRFW 精简版 v0.4.6 · MoonKnight (Venompool888) · 免费 · 严禁倒卖",
                                 WS_POPUP, CW_USEDEFAULT, CW_USEDEFAULT, initW, initH,
                                 nullptr, nullptr, hInst, nullptr);
