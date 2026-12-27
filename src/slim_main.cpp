@@ -405,8 +405,9 @@ void PlaceWindowInitially() {
 
 // ------------------------------------------------------------- control art
 void DrawSwitch(HDC dc, const RECT& rc, bool on, bool enabled) {
-    // The track always uses the accent color; the white square knob's side shows the state.
-    const COLORREF track = enabled ? kAccent : kAccentDim;
+    // Accent track only when switched on; off uses the neutral track, disabled dims it.
+    const COLORREF track = on ? (enabled ? kAccent : kAccentDim)
+                              : (enabled ? kSwitchOff : RGB(0x27, 0x26, 0x28));
     FillSolidRect(dc, rc, track);
     const int inset = S(3);
     const int side = (rc.bottom - rc.top) - inset * 2;
