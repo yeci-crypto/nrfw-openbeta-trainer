@@ -454,11 +454,15 @@ void DrawExpandIcon(HDC dc, int cx, int cy, bool expanded, COLORREF col) {
     }
 }
 
-// Pin icon: one horizontal bar above, one horizontal bar below.
+// Pin icon: 丅 (top bar + downward stem) over 丄 (bottom bar + upward stem).
 void DrawPinIcon(HDC dc, int cx, int cy, COLORREF col) {
     const int len = S(11), thick = std::max(1, S(2));
-    DrawBar(dc, cx, cy - S(3), len, thick, col);
-    DrawBar(dc, cx, cy + S(3), len, thick, col);
+    const int stemHalf = std::max(1, S(1));
+    const int topY = cy - S(4), botY = cy + S(4);
+    DrawBar(dc, cx, topY, len, thick, col);
+    DrawBar(dc, cx, botY, len, thick, col);
+    FillSolidRect(dc, RECT{cx - stemHalf, topY, cx + stemHalf, cy - S(1)}, col);
+    FillSolidRect(dc, RECT{cx - stemHalf, cy + S(1), cx + stemHalf, botY}, col);
 }
 
 void DrawCloseIcon(HDC dc, int cx, int cy, COLORREF col) {
