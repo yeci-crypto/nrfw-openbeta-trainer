@@ -4,7 +4,10 @@
 // Slim personal build (NRFW_SLIM_BUILD): lock HP, five-step parry window,
 // five-step exp/insight/gather multipliers, weather + time + vendor restock,
 // and a compact nearby-shortcut radar. Every other capability is compiled out.
-// All controls are custom-drawn in the painterly dark/gold style.
+//
+// Compact frameless overlay: the radar is the only thing shown at rest; all
+// other controls sit inside two collapsible drawers. Switches use an accent
+// track with a square knob, and option groups use neutral segmented controls.
 // ============================================================================
 #ifndef NRFW_SLIM_BUILD
 #error "slim_main.cpp is only built with -DNRFW_SLIM_BUILD"
@@ -29,9 +32,37 @@ using namespace trainer::theme;
 
 namespace {
 
+// ------------------------------------------------------------------ metrics
+constexpr int WIN_W = 300;
+constexpr int PAD = 12;
+constexpr int TITLE_H = 30;
+constexpr int RADAR_ROWS = 6;
+constexpr int RADAR_ROW_H = 21;
+constexpr int EXP_H = 26;
+constexpr int COMBAT_H = 152;
+constexpr int WORLD_H = 142;
+constexpr int FOOTER_H = 16;
+constexpr int kNoPos = -100000;
+
+// ------------------------------------------------------- flat control palette
+constexpr COLORREF kCtlWell    = RGB(0x21, 0x1E, 0x1B); // segmented container
+constexpr COLORREF kCtlSel     = RGB(0x44, 0x40, 0x3B); // selected segment fill
+constexpr COLORREF kCtlSelDim  = RGB(0x2C, 0x29, 0x25); // selected but disabled
+constexpr COLORREF kCtlHover   = RGB(0x2D, 0x2A, 0x26); // hover wash
+constexpr COLORREF kCtlLabel   = RGB(0xA9, 0xA1, 0x95); // idle option label
+constexpr COLORREF kCtlTextOn  = RGB(0xF4, 0xF0, 0xE7); // active label
+constexpr COLORREF kCtlTextOff = RGB(0x5C, 0x56, 0x4E); // disabled label
+constexpr COLORREF kCtlTextDim = RGB(0x6C, 0x65, 0x5B); // disabled selected label
+constexpr COLORREF kSwitchOff  = RGB(0x39, 0x35, 0x31); // switch track (off)
+constexpr COLORREF kSwitchKnob = RGB(0xF4, 0xF0, 0xE7); // square switch knob
+constexpr COLORREF kRadarWell  = RGB(0x1B, 0x19, 0x17); // radar surface
+
 enum HitId : int {
     H_NONE = 0,
-    H_TOPMOST,
+    H_PIN,
+    H_CLOSE,
+    H_EXP_COMBAT,
+    H_EXP_WORLD,
     H_LOCK,
     H_PARRY,
     H_EXP,
@@ -64,6 +95,8 @@ struct SlimConfig {
     int gather = 0;
     int weatherPreset = 0;
     float hour = 12.0f;
+    int posX = kNoPos;
+    int posY = kNoPos;
 };
 
 struct App {
@@ -75,15 +108,17 @@ struct App {
     HFONT fBody = nullptr;
     HFONT fSmall = nullptr;
     HFONT fMono = nullptr;
+    HFONT fTiny = nullptr;
 
     std::unique_ptr<TrainerEngine> engine;
     SlimConfig cfg;
     LiveSnapshot snap;
     bool topmost = false;
+    bool expandCombat = false;
+    bool expandWorld = false;
 
     std::vector<Hit> hits;
     RECT timeTrack{};
-    RECT radarList{};
     int hoverId = H_NONE;
     int hoverArg = 0;
     bool draggingTime = false;
@@ -93,17 +128,17 @@ struct App {
     std::vector<RadarRow> rows;
     uint64_t lastShortcutsRev = ~0ULL;
     int radarScroll = 0;
-    int radarVisibleRows = 0;
 
     uint64_t weatherAppliedRev = 0;
     uint64_t timeAppliedRev = 0;
-    uint64_t lastActionSeq = 0;
 };
 
 App g;
 
 int S(int v) { return MulDiv(v, static_cast<int>(g.dpi), 96); }
+RECT Sc(int l, int t, int r, int b) { return RECT{S(l), S(t), S(r), S(b)}; }
 
+// ------------------------------------------------------------------ config
 std::wstring ConfigPath() {
     wchar_t local[MAX_PATH]{};
     if (GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH) > 0) {
@@ -155,15 +190,17 @@ void LoadConfig() {
     g.cfg.gather = ReadInt(text, L"gather", 0, 0, static_cast<int>(slim::kLevelCount) - 1);
     g.cfg.weatherPreset = ReadInt(text, L"weatherPreset", 0, 0, static_cast<int>(std::size(kWeatherPresets)) - 1);
     g.cfg.hour = static_cast<float>(ReadDouble(text, L"hour", 12.0, 0.0, 24.0));
+    g.cfg.posX = ReadInt(text, L"posX", kNoPos, -32000, 32000);
+    g.cfg.posY = ReadInt(text, L"posY", kNoPos, -32000, 32000);
 }
 
 void SaveConfig() {
-    char buf[512];
+    char buf[640];
     const int n = std::snprintf(buf, sizeof(buf),
         "{\n  \"lockHp\": %d,\n  \"parry\": %d,\n  \"exp\": %d,\n  \"insight\": %d,\n  \"gather\": %d,\n"
-        "  \"weatherPreset\": %d,\n  \"hour\": %.2f\n}\n",
+        "  \"weatherPreset\": %d,\n  \"hour\": %.2f,\n  \"posX\": %d,\n  \"posY\": %d\n}\n",
         g.cfg.lockHp ? 1 : 0, g.cfg.parry, g.cfg.exp, g.cfg.insight, g.cfg.gather,
-        g.cfg.weatherPreset, static_cast<double>(g.cfg.hour));
+        g.cfg.weatherPreset, static_cast<double>(g.cfg.hour), g.cfg.posX, g.cfg.posY);
     if (n <= 0) return;
     FILE* f = nullptr;
     if (_wfopen_s(&f, ConfigPath().c_str(), L"wb") != 0 || !f) return;
@@ -171,60 +208,29 @@ void SaveConfig() {
     std::fclose(f);
 }
 
+// ------------------------------------------------------------------ fonts
 void DestroyFonts() {
-    for (HFONT* f : {&g.fTitle, &g.fSection, &g.fBody, &g.fSmall, &g.fMono}) {
+    for (HFONT* f : {&g.fTitle, &g.fSection, &g.fBody, &g.fSmall, &g.fMono, &g.fTiny}) {
         if (*f) { DeleteObject(*f); *f = nullptr; }
     }
 }
 
 void CreateFonts() {
     DestroyFonts();
-    const int h1 = -MulDiv(17, static_cast<int>(g.dpi), 96);
-    const int h2 = -MulDiv(13, static_cast<int>(g.dpi), 96);
-    const int h3 = -MulDiv(13, static_cast<int>(g.dpi), 96);
-    const int h4 = -MulDiv(12, static_cast<int>(g.dpi), 96);
-    g.fTitle = CreateFontW(h1, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                           OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                           DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
-    g.fSection = CreateFontW(h2, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                             DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
-    g.fBody = CreateFontW(h3, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                          OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                          DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
-    g.fSmall = CreateFontW(h4, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                           OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                           DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
-    g.fMono = CreateFontW(h4, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                          OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                          DEFAULT_PITCH | FF_SWISS, L"Consolas");
+    auto mk = [](int px, int weight, const wchar_t* face) {
+        return CreateFontW(-MulDiv(px, static_cast<int>(g.dpi), 96), 0, 0, 0, weight, FALSE, FALSE, FALSE,
+                           DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                           DEFAULT_PITCH | FF_SWISS, face);
+    };
+    g.fTitle = mk(13, FW_SEMIBOLD, L"Microsoft YaHei UI");
+    g.fSection = mk(12, FW_SEMIBOLD, L"Microsoft YaHei UI");
+    g.fBody = mk(12, FW_NORMAL, L"Microsoft YaHei UI");
+    g.fSmall = mk(11, FW_NORMAL, L"Microsoft YaHei UI");
+    g.fMono = mk(11, FW_NORMAL, L"Consolas");
+    g.fTiny = mk(10, FW_NORMAL, L"Microsoft YaHei UI");
 }
 
 // ---------------------------------------------------------------- GDI helpers
-
-void FillBox(HDC dc, const RECT& rc, COLORREF fill, COLORREF border, int bw) {
-    HBRUSH br = CreateSolidBrush(fill);
-    HPEN pen = CreatePen(PS_SOLID, bw, border);
-    HGDIOBJ ob = SelectObject(dc, br);
-    HGDIOBJ op = SelectObject(dc, pen);
-    RoundRect(dc, rc.left, rc.top, rc.right, rc.bottom, S(12), S(12));
-    SelectObject(dc, ob);
-    SelectObject(dc, op);
-    DeleteObject(br);
-    DeleteObject(pen);
-}
-
-void FillRectBox(HDC dc, const RECT& rc, COLORREF fill, COLORREF border, int bw) {
-    HBRUSH br = CreateSolidBrush(fill);
-    FillRect(dc, &rc, br);
-    DeleteObject(br);
-    if (bw > 0) {
-        HBRUSH fb = CreateSolidBrush(border);
-        FrameRect(dc, &rc, fb);
-        DeleteObject(fb);
-    }
-}
-
 void FillCircle(HDC dc, int cx, int cy, int r, COLORREF fill, COLORREF border) {
     HBRUSH br = CreateSolidBrush(fill);
     HPEN pen = CreatePen(PS_SOLID, 1, border);
@@ -257,8 +263,11 @@ void AddHit(int id, const RECT& rc, int arg, bool enabled) {
 
 bool IsHover(int id, int arg) { return g.hoverId == id && g.hoverArg == arg; }
 
-// ------------------------------------------------------------------ snapshot
+void DrawHairline(HDC dc, int x1, int x2, int y) {
+    FillSolidRect(dc, RECT{x1, y, x2, y + 1}, kBorderSubtle);
+}
 
+// ---------------------------------------------------------------- snapshot
 std::wstring FormatLevel(float v, bool whole) {
     wchar_t b[32]{};
     if (whole) swprintf(b, 32, L"%.0f×", static_cast<double>(v));
@@ -277,9 +286,10 @@ std::wstring CompassText(float dx, float dz) {
 }
 
 void RebuildRadarRows() {
+    const int keepScroll = g.radarScroll;
     g.rows.clear();
-    g.radarScroll = 0;
-    if (!g.snap.shortcuts) return;
+    g.radarScroll = keepScroll;
+    if (!g.snap.shortcuts) { g.radarScroll = 0; return; }
     std::vector<const ShortcutSnapshot*> picked;
     for (const auto& sc : *g.snap.shortcuts) {
         if (sc.distance <= 120.0f) picked.push_back(&sc);
@@ -336,210 +346,261 @@ void SendSlimMerits(const LiveSnapshot& s) {
     }
 }
 
-// ------------------------------------------------------------------ drawing
-
+// ------------------------------------------------------------------ layout
 struct Layout {
-    RECT survival{};
-    RECT rates{};
-    RECT world{};
-    RECT radar{};
-    RECT toast{};
+    RECT title{};
+    RECT pin{};
+    RECT close{};
+    RECT radarHeader{};
+    RECT radarList{};
+    RECT expCombat{};
+    RECT combatContent{};
+    RECT expWorld{};
+    RECT worldContent{};
     RECT footer{};
+    int totalH = 0;
 };
 
-Layout ComputeLayout(const RECT& client) {
+Layout ComputeLayout() {
     Layout L{};
-    const int W = client.right - client.left;
-    int y = S(78);
-    const int x = S(14), w = W - S(28);
+    L.title = Sc(0, 0, WIN_W, TITLE_H);
+    const int closeR = WIN_W - 10, closeL = closeR - 22;
+    L.close = Sc(closeL, 4, closeR, 26);
+    const int pinR = closeL - 4, pinL = pinR - 40;
+    L.pin = Sc(pinL, 4, pinR, 26);
 
-    L.survival = {x, y, x + w, y + S(58)}; y += S(58) + S(8);
-    L.rates = {x, y, x + w, y + S(148)}; y += S(148) + S(8);
-    L.world = {x, y, x + w, y + S(166)}; y += S(166) + S(8);
-    const int bottomReserve = S(8) + S(18) + S(20) + S(2);
-    const int radarH = std::max(S(112), static_cast<int>(client.bottom - client.top) - y - bottomReserve);
-    L.radar = {x, y, x + w, y + radarH}; y += radarH + S(8);
-    L.toast = {x, y, x + w, y + S(18)}; y += S(18) + S(2);
-    L.footer = {x, y, x + w, y + S(20)};
+    int y = TITLE_H + 6;
+    L.radarHeader = Sc(PAD, y, WIN_W - PAD, y + 20); y += 20 + 4;
+    const int listH = RADAR_ROWS * RADAR_ROW_H + 8;
+    L.radarList = Sc(PAD, y, WIN_W - PAD, y + listH); y += listH + 8;
+
+    L.expCombat = Sc(PAD, y, WIN_W - PAD, y + EXP_H); y += EXP_H;
+    if (g.expandCombat) {
+        L.combatContent = Sc(PAD, y, WIN_W - PAD, y + COMBAT_H);
+        y += COMBAT_H;
+    }
+    L.expWorld = Sc(PAD, y, WIN_W - PAD, y + EXP_H); y += EXP_H;
+    if (g.expandWorld) {
+        L.worldContent = Sc(PAD, y, WIN_W - PAD, y + WORLD_H);
+        y += WORLD_H;
+    }
+    L.footer = Sc(PAD, y + 4, WIN_W - PAD, y + 4 + FOOTER_H);
+    y += 4 + FOOTER_H + 4;
+    L.totalH = y;
     return L;
 }
 
-void DrawSectionTitle(HDC dc, int x, int y, const wchar_t* title) {
-    RECT bar{x, y + S(4), x + S(3), y + S(15)};
-    FillRectBox(dc, bar, kAccentGold, kAccentGold, 0);
-    RECT trc{x + S(9), y, x + S(260), y + S(20)};
-    DrawText1(dc, title, trc, g.fSection, kTextPrimary, DT_LEFT);
+INT_PTR DesiredHeight() { return static_cast<INT_PTR>(S(ComputeLayout().totalH)); }
+
+void ResizeToContent() {
+    if (!g.hwnd) return;
+    RECT wr{};
+    GetWindowRect(g.hwnd, &wr);
+    const int w = S(WIN_W);
+    const int h = S(ComputeLayout().totalH);
+    int top = wr.top;
+    const HMONITOR mon = MonitorFromRect(&wr, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (GetMonitorInfoW(mon, &mi)) {
+        if (top + h > mi.rcWork.bottom) top = std::max<LONG>(mi.rcWork.top, mi.rcWork.bottom - h);
+        if (top < mi.rcWork.top) top = mi.rcWork.top;
+    }
+    SetWindowPos(g.hwnd, nullptr, wr.left, top, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
+void PlaceWindowInitially() {
+    RECT work{};
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+    const int w = S(WIN_W);
+    const int h = S(ComputeLayout().totalH);
+    const bool saved = g.cfg.posX != kNoPos && g.cfg.posY != kNoPos;
+    int x = saved ? g.cfg.posX : static_cast<int>(work.right) - w - S(24);
+    int y = saved ? g.cfg.posY : static_cast<int>(work.top) + S(24);
+    x = std::clamp(x, static_cast<int>(work.left) - w + S(80), static_cast<int>(work.right) - S(80));
+    y = std::clamp(y, static_cast<int>(work.top), static_cast<int>(work.bottom) - S(40));
+    SetWindowPos(g.hwnd, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+// ------------------------------------------------------------- control art
 void DrawSwitch(HDC dc, const RECT& rc, bool on, bool enabled) {
-    const COLORREF track = on ? (enabled ? kAccentGold : RGB(0x6B, 0x5A, 0x38)) : kBgInput;
-    const COLORREF border = on ? kAccentGold : kBorderHover;
-    FillBox(dc, rc, track, border, 1);
-    const int r = (rc.bottom - rc.top) / 2 - S(3);
+    COLORREF track = on ? (enabled ? kAccentGold : RGB(0x77, 0x66, 0x45))
+                        : (enabled ? kSwitchOff : RGB(0x2C, 0x28, 0x25));
+    DrawRoundRect(dc, rc, S(3), track, CLR_INVALID, 0);
+    const int side = (rc.bottom - rc.top) - S(4);
+    const int top = rc.top + S(2);
+    const int left = on ? rc.right - S(2) - side : rc.left + S(2);
+    const RECT knob{left, top, left + side, top + side};
+    DrawRoundRect(dc, knob, S(2), enabled ? kSwitchKnob : RGB(0x80, 0x77, 0x6B), CLR_INVALID, 0);
+}
+
+RECT SegCellRect(const RECT& box, int index, int cols, int count) {
+    const int rows = (count + cols - 1) / cols;
+    const int pad = S(2), gap = S(2);
+    const int innerW = (box.right - box.left) - pad * 2;
+    const int innerH = (box.bottom - box.top) - pad * 2;
+    const int cw = (innerW - gap * (cols - 1)) / cols;
+    const int ch = (innerH - gap * (rows - 1)) / rows;
+    const int c = index % cols, r = index / cols;
+    RECT rc{box.left + pad + c * (cw + gap), box.top + pad + r * (ch + gap), 0, 0};
+    rc.right = rc.left + cw;
+    rc.bottom = rc.top + ch;
+    return rc;
+}
+
+void DrawSegmented(HDC dc, const RECT& box, const std::vector<std::wstring>& labels,
+                   int selected, int hoverIdx, bool enabled, int cols) {
+    DrawRoundRect(dc, box, S(4), kCtlWell, CLR_INVALID, 0);
+    const int n = static_cast<int>(labels.size());
+    for (int i = 0; i < n; ++i) {
+        const RECT cell = SegCellRect(box, i, cols, n);
+        const bool sel = (i == selected);
+        const bool hov = enabled && !sel && hoverIdx == i;
+        if (sel) {
+            DrawRoundRect(dc, cell, S(2), enabled ? kCtlSel : kCtlSelDim, CLR_INVALID, 0);
+        } else if (hov) {
+            DrawRoundRect(dc, cell, S(2), kCtlHover, CLR_INVALID, 0);
+        }
+        COLORREF tc = kCtlLabel;
+        if (!enabled) tc = sel ? kCtlTextDim : kCtlTextOff;
+        else if (sel || hov) tc = kCtlTextOn;
+        DrawText1(dc, labels[i], cell, g.fSmall, tc, DT_CENTER);
+    }
+}
+
+void DrawChevron(HDC dc, int cx, int cy, bool down, COLORREF col) {
+    POINT p[3];
+    if (down) {
+        p[0] = {cx - S(4), cy - S(2)};
+        p[1] = {cx + S(4), cy - S(2)};
+        p[2] = {cx, cy + S(3)};
+    } else {
+        p[0] = {cx - S(2), cy - S(4)};
+        p[1] = {cx + S(3), cy};
+        p[2] = {cx - S(2), cy + S(4)};
+    }
+    HBRUSH br = CreateSolidBrush(col);
+    HPEN pen = CreatePen(PS_SOLID, 1, col);
+    HGDIOBJ ob = SelectObject(dc, br);
+    HGDIOBJ op = SelectObject(dc, pen);
+    Polygon(dc, p, 3);
+    SelectObject(dc, ob);
+    SelectObject(dc, op);
+    DeleteObject(br);
+    DeleteObject(pen);
+}
+
+void DrawExpander(HDC dc, const RECT& rc, const wchar_t* title, bool expanded, int hitId) {
+    const bool hov = IsHover(hitId, 0);
+    if (hov) DrawRoundRect(dc, rc, S(4), kCtlHover, CLR_INVALID, 0);
     const int cy = (rc.top + rc.bottom) / 2;
-    const int cx = on ? rc.right - (rc.bottom - rc.top) / 2 : rc.left + (rc.bottom - rc.top) / 2;
-    FillCircle(dc, cx, cy, r, on ? kTextDark : (enabled ? kTextSecondary : kTextMuted), on ? kTextDark : kBorderHover);
+    DrawChevron(dc, rc.left + S(11), cy, expanded, hov ? kCtlTextOn : kCtlLabel);
+    RECT trc{rc.left + S(24), rc.top, rc.right - S(6), rc.bottom};
+    DrawText1(dc, title, trc, g.fSection, hov ? kCtlTextOn : kTextPrimary, DT_LEFT);
 }
 
-void DrawChip(HDC dc, const RECT& rc, const std::wstring& label, bool selected, bool hover, bool enabled) {
-    COLORREF fill = kBgInput, border = kBorderSubtle, text = kTextSecondary;
-    if (selected) {
-        fill = enabled ? kAccentGold : RGB(0x5B, 0x4C, 0x30);
-        border = kAccentGold;
-        text = kTextDark;
-    } else if (!enabled) {
-        text = kTextMuted;
-    } else if (hover) {
-        fill = kBgCardElevated;
-        border = kBorderHover;
-        text = kTextPrimary;
-    }
-    FillBox(dc, rc, fill, border, 1);
-    DrawText1(dc, label, rc, g.fSmall, text, DT_CENTER);
-}
+void DrawCombatContent(HDC dc, const RECT& c) {
+    const int left = c.left, right = c.right;
+    int y = c.top + S(4);
+    const bool personal = g.snap.inWorld && g.snap.writeAllowed;
 
-void PaintAll(HDC dc, const RECT& cr) {
-    const int W = cr.right - cr.left;
-
-    // Background
-    HBRUSH bg = CreateSolidBrush(kBgWindow);
-    FillRect(dc, &cr, bg);
-    DeleteObject(bg);
-
-    // -------- Header
-    RECT hair{0, S(44) - 1, W, S(44)};
-    FillRectBox(dc, hair, kBorderSubtle, kBorderSubtle, 0);
+    // Lock HP row (switch)
     {
-        RECT trc{S(14), S(2), S(260), S(28)};
-        DrawText1(dc, L"NRFW 精简版", trc, g.fTitle, kTextPrimary, DT_LEFT);
-        RECT vrc{S(14) + S(122), S(4), S(300), S(26)};
-        DrawText1(dc, L"v0.4.6", vrc, g.fSmall, kTextMutedLift, DT_LEFT);
-
-        const int tw = S(70), th = S(26);
-        RECT top{W - S(12) - tw, S(9), W - S(12), S(9) + th};
-        const bool hov = IsHover(H_TOPMOST, 0);
-        FillBox(dc, top, g.topmost ? kAccentGoldDim : (hov ? kBgCardElevated : kBgCard),
-                g.topmost ? kBorderGold : (hov ? kBorderHover : kBorderSubtle), 1);
-        DrawText1(dc, g.topmost ? L"已置顶" : L"置顶", top, g.fSmall,
-                  g.topmost ? kAccentGold : (hov ? kTextPrimary : kTextSecondary), DT_CENTER);
-        AddHit(H_TOPMOST, top, 0, true);
-    }
-
-    // -------- Status strip
-    {
-        const bool connected = g.snap.connected;
-        const bool inWorld = g.snap.inWorld;
-        COLORREF dot = kTextMuted;
-        if (connected && inWorld) dot = g.snap.realmWriteAllowed ? kAccentSage : kAccentAmber;
-        else if (connected) dot = kAccentAmber;
-        FillCircle(dc, S(20), S(59), S(4), dot, dot);
-
-        std::wstring st = g.snap.statusMessage.empty() ? L"等待游戏…" : g.snap.statusMessage;
-        if (inWorld) st += g.snap.realmWriteAllowed ? L" · 离线单人" : L" · 只读 / 非单人";
-        RECT src{S(32), S(45), W - S(12), S(75)};
-        DrawText1(dc, st, src, g.fBody, inWorld ? kTextPrimary : kTextSecondary, DT_LEFT);
-    }
-
-    const Layout L = ComputeLayout(cr);
-
-    // -------- Survival card
-    {
-        FillBox(dc, L.survival, kBgCard, kBorderSubtle, 1);
-        const bool personal = g.snap.inWorld && g.snap.writeAllowed;
-        const int x = L.survival.left + S(12), cy = L.survival.top, h = S(58);
-        RECT lrc{x, cy + S(6), x + S(220), cy + S(28)};
-        DrawText1(dc, L"锁血", lrc, g.fSection, personal ? kTextPrimary : kTextMutedLift, DT_LEFT);
-        RECT src{x, cy + S(29), x + S(260), cy + S(49)};
-        DrawText1(dc, personal ? L"锁定当前生命值（无热键）" : L"进入可写单人世界后可用", src, g.fSmall,
-                  kTextMuted, DT_LEFT);
-
-        const int sw = S(46), sh = S(24);
-        RECT swrc{L.survival.right - S(12) - sw, cy + (h - sh) / 2, L.survival.right - S(12), cy + (h - sh) / 2 + sh};
+        RECT row{left, y, right, y + S(28)};
+        RECT lrc{left + S(4), row.top, right - S(48), row.bottom};
+        DrawText1(dc, L"锁血", lrc, g.fBody, personal ? kTextPrimary : kCtlTextOff, DT_LEFT);
+        RECT swrc{right - S(36), row.top + S(4), right, row.top + S(24)};
         DrawSwitch(dc, swrc, g.cfg.lockHp, personal);
-        AddHit(H_LOCK, swrc, 0, personal);
+        AddHit(H_LOCK, row, 0, personal);
     }
+    y += S(28) + S(4);
 
-    // -------- Rates card
-    {
-        FillBox(dc, L.rates, kBgCard, kBorderSubtle, 1);
-        DrawSectionTitle(dc, L.rates.left + S(12), L.rates.top + S(8), L"倍率");
+    struct RowDef {
+        int hitId;
+        const wchar_t* label;
+        int selected;
+        bool enabled;
+    };
+    RowDef defs[4] = {
+        {H_PARRY,   L"弹反窗口", g.cfg.parry,
+         g.snap.inWorld && g.snap.realmWriteAllowed && g.snap.qol.parryWindowAvailable},
+        {H_EXP,     L"经验倍率", g.cfg.exp,
+         g.snap.inWorld && g.snap.writeAllowed && g.snap.qol.expMultiplierAvailable},
+        {H_INSIGHT, L"洞察倍率", g.cfg.insight,
+         g.snap.inWorld && g.snap.writeAllowed && g.snap.qol.insightMultiplierAvailable},
+        {H_GATHER,  L"采集掉落", g.cfg.gather,
+         g.snap.inWorld && g.snap.realmWriteAllowed && g.snap.qol.gatherDropAvailable},
+    };
+    for (int i = 0; i < 4; ++i) {
+        const auto& d = defs[i];
+        const int rowY = y + i * S(28);
+        RECT lrc{left + S(4), rowY, left + S(62), rowY + S(26)};
+        DrawText1(dc, d.label, lrc, g.fBody, d.enabled ? kCtlLabel : kCtlTextOff, DT_LEFT);
 
-        struct RowDef {
-            int hitId;
-            const wchar_t* label;
-            int selected;
-            bool enabled;
-        };
-        const int rowStep = S(28), chipW = S(44), chipH = S(24), gap = S(4);
-        const int firstRowY = L.rates.top + S(36);
-        RowDef defs[4] = {
-            {H_PARRY,   L"弹反窗口", g.cfg.parry,
-             g.snap.inWorld && g.snap.realmWriteAllowed && g.snap.qol.parryWindowAvailable},
-            {H_EXP,     L"经验倍率", g.cfg.exp,
-             g.snap.inWorld && g.snap.writeAllowed && g.snap.qol.expMultiplierAvailable},
-            {H_INSIGHT, L"洞察倍率", g.cfg.insight,
-             g.snap.inWorld && g.snap.writeAllowed && g.snap.qol.insightMultiplierAvailable},
-            {H_GATHER,  L"采集掉落", g.cfg.gather,
-             g.snap.inWorld && g.snap.realmWriteAllowed && g.snap.qol.gatherDropAvailable},
-        };
-        const int totalW = chipW * 5 + gap * 4;
-        const int startX = L.rates.right - S(12) - totalW;
-        for (int i = 0; i < 4; ++i) {
-            const auto& d = defs[i];
-            const int rowY = firstRowY + i * rowStep;
-            RECT lrc{L.rates.left + S(12), rowY, startX - S(6), rowY + chipH};
-            DrawText1(dc, d.label, lrc, g.fBody, d.enabled ? kTextSecondary : kTextMuted, DT_LEFT);
-            for (int k = 0; k < 5; ++k) {
-                RECT crc{startX + k * (chipW + gap), rowY, startX + k * (chipW + gap) + chipW, rowY + chipH};
-                std::wstring label;
-                if (d.hitId == H_PARRY) label = FormatLevel(slim::kParryLevels[k], true);
-                else if (d.hitId == H_GATHER) label = FormatLevel(static_cast<float>(slim::kGatherLevels[k]), true);
-                else label = FormatLevel(slim::kProgressionLevels[k], false);
-                DrawChip(dc, crc, label, k == d.selected, IsHover(d.hitId, k), d.enabled);
-                AddHit(d.hitId, crc, k, d.enabled);
-            }
+        const RECT box{left + S(64), rowY + S(2), right, rowY + S(24)};
+        std::vector<std::wstring> labels;
+        labels.reserve(5);
+        for (int k = 0; k < static_cast<int>(slim::kLevelCount); ++k) {
+            if (d.hitId == H_PARRY) labels.push_back(FormatLevel(slim::kParryLevels[k], true));
+            else if (d.hitId == H_GATHER) labels.push_back(FormatLevel(static_cast<float>(slim::kGatherLevels[k]), true));
+            else labels.push_back(FormatLevel(slim::kProgressionLevels[k], false));
+        }
+        DrawSegmented(dc, box, labels, d.selected,
+                      g.hoverId == d.hitId ? g.hoverArg : -1,
+                      d.enabled, 5);
+        for (int k = 0; k < static_cast<int>(labels.size()); ++k) {
+            AddHit(d.hitId, SegCellRect(box, k, 5, static_cast<int>(labels.size())), k, d.enabled);
         }
     }
+}
 
-    // -------- World card
+void DrawWorldContent(HDC dc, const RECT& c) {
+    const int left = c.left, right = c.right;
+    int y = c.top + S(4);
+
+    // Weather grid (4 columns x 2 rows)
     {
-        FillBox(dc, L.world, kBgCard, kBorderSubtle, 1);
-        DrawSectionTitle(dc, L.world.left + S(12), L.world.top + S(8), L"世界");
-
-        const bool weatherOk = g.snap.inWorld && g.snap.realmWriteAllowed &&
-                               g.snap.weather.available && g.snap.weather.writable;
-        const int innerX = L.world.left + S(12), innerW = (L.world.right - L.world.left) - S(24);
-        const int chipGap = S(6), rowStep = S(28);
-        const int chipW = (innerW - chipGap * 3) / 4;
-        const int chipH = S(24);
-        const int wy0 = L.world.top + S(34);
-        for (int i = 0; i < static_cast<int>(std::size(kWeatherPresets)); ++i) {
-            const int col = i % 4, row = i / 4;
-            RECT crc{innerX + col * (chipW + chipGap), wy0 + row * rowStep,
-                     innerX + col * (chipW + chipGap) + chipW, wy0 + row * rowStep + chipH};
-            DrawChip(dc, crc, kWeatherPresets[i].zh, i == g.cfg.weatherPreset, IsHover(H_WEATHER, i), weatherOk);
-            AddHit(H_WEATHER, crc, i, weatherOk);
+        RECT lrc{left + S(4), y, right, y + S(16)};
+        DrawText1(dc, L"天气", lrc, g.fSmall, kCtlLabel, DT_LEFT);
+        y += S(16) + S(2);
+    }
+    const bool weatherOk = g.snap.inWorld && g.snap.realmWriteAllowed &&
+                           g.snap.weather.available && g.snap.weather.writable;
+    {
+        const int count = static_cast<int>(std::size(kWeatherPresets));
+        const RECT box{left, y, right, y + S(52)};
+        std::vector<std::wstring> labels;
+        labels.reserve(static_cast<size_t>(count));
+        for (int i = 0; i < count; ++i) labels.push_back(kWeatherPresets[i].zh);
+        DrawSegmented(dc, box, labels, g.cfg.weatherPreset,
+                      g.hoverId == H_WEATHER ? g.hoverArg : -1, weatherOk, 4);
+        for (int i = 0; i < count; ++i) {
+            AddHit(H_WEATHER, SegCellRect(box, i, 4, count), i, weatherOk);
         }
+        y += S(52) + S(6);
+    }
 
-        const bool timeOk = g.snap.inWorld && g.snap.realmWriteAllowed &&
-                            g.snap.realmTime.available && g.snap.realmTime.writable;
-        const int timeY = wy0 + 2 * rowStep + S(2);
-        RECT tlrc{innerX, timeY, innerX + S(40), timeY + S(24)};
-        DrawText1(dc, L"时间", tlrc, g.fBody, timeOk ? kTextSecondary : kTextMuted, DT_LEFT);
+    // Time slider
+    const bool timeOk = g.snap.inWorld && g.snap.realmWriteAllowed &&
+                        g.snap.realmTime.available && g.snap.realmTime.writable;
+    {
+        const int rowH = S(28);
+        RECT lrc{left + S(4), y, left + S(38), y + rowH};
+        DrawText1(dc, L"时间", lrc, g.fBody, timeOk ? kCtlLabel : kCtlTextOff, DT_LEFT);
 
-        const int valW = S(58);
-        const int tx0 = innerX + S(42), tx1 = innerX + innerW - valW - S(8);
-        RECT trk{tx0, timeY + S(9), tx1, timeY + S(15)};
+        const int tx0 = left + S(42), tx1 = right - S(48);
+        const int ty = y + rowH / 2;
+        RECT trk{tx0, ty - S(2), tx1, ty + S(2)};
         g.timeTrack = trk;
         const float frac = std::clamp(g.cfg.hour / 24.0f, 0.0f, 0.999f);
-        FillBox(dc, trk, kBarTrack, kBarBorder, 1);
-        if (frac > 0.005f) {
-            RECT fill{trk.left, trk.top, trk.left + static_cast<int>((trk.right - trk.left) * frac), trk.bottom};
-            if (fill.right > fill.left + S(4)) FillBox(dc, fill, timeOk ? kAccentGold : kTextMuted, timeOk ? kAccentGold : kTextMuted, 1);
-        }
+        DrawRoundRect(dc, trk, S(2), timeOk ? kSwitchOff : RGB(0x2A, 0x27, 0x24), CLR_INVALID, 0);
         const int thumbX = tx0 + static_cast<int>((tx1 - tx0 - 1) * frac);
-        const int thumbY = timeY + S(12);
-        FillCircle(dc, thumbX, thumbY, S(6), timeOk ? kAccentGold : kTextMuted, timeOk ? kAccentGold : kBorderHover);
+        if (thumbX > tx0 + S(2)) {
+            RECT fill{tx0, trk.top, thumbX, trk.bottom};
+            DrawRoundRect(dc, fill, S(2), timeOk ? kAccentGold : RGB(0x6B, 0x5D, 0x43), CLR_INVALID, 0);
+        }
+        FillCircle(dc, thumbX, ty, S(6), timeOk ? kSwitchKnob : RGB(0x7E, 0x76, 0x6B),
+                   timeOk ? kAccentGold : RGB(0x55, 0x4E, 0x45));
 
         wchar_t hb[32]{};
         int hh = static_cast<int>(g.cfg.hour);
@@ -547,105 +608,161 @@ void PaintAll(HDC dc, const RECT& cr) {
         if (mm >= 60) { mm = 0; hh = (hh + 1) % 24; }
         if (hh >= 24) hh = 23;
         swprintf(hb, 32, L"%02d:%02d", hh, mm);
-        RECT valRc{tx1 + S(4), timeY, innerX + innerW, timeY + S(24)};
-        DrawText1(dc, hb, valRc, g.fMono, timeOk ? kAccentGold : kTextMuted, DT_RIGHT);
-        RECT timeHit{tx0 - S(4), timeY - S(4), tx1 + S(4), timeY + S(26)};
-        AddHit(H_TIME, timeHit, 0, timeOk);
+        RECT valRc{right - S(42), y, right, y + rowH};
+        DrawText1(dc, hb, valRc, g.fMono, timeOk ? kCtlTextOn : kCtlTextDim, DT_RIGHT);
 
-        const bool restockOk = g.snap.inWorld && g.snap.realmWriteAllowed &&
-                               (g.snap.vendorsCanRestock || g.snap.finley.canRestock);
-        RECT btn{innerX, L.world.bottom - S(8) - S(28), innerX + innerW, L.world.bottom - S(8)};
+        AddHit(H_TIME, RECT{left + S(36), y, right - S(40), y + rowH}, 0, timeOk);
+        y += rowH + S(6);
+    }
+
+    // Restock button
+    const bool restockOk = g.snap.inWorld && g.snap.realmWriteAllowed &&
+                           (g.snap.vendorsCanRestock || g.snap.finley.canRestock);
+    {
+        RECT btn{left, y, right, y + S(26)};
         const bool hov = IsHover(H_RESTOCK, 0);
-        FillBox(dc, btn, restockOk ? (hov ? RGB(0x3B, 0x30, 0x1F) : kAccentGoldDim) : kBgInput,
-                restockOk ? kBorderGold : kBorderSubtle, 1);
-        DrawText1(dc, L"立即补货 · 芬利与全部商人", btn, g.fSmall,
-                  restockOk ? (hov ? kAccentGoldHover : kAccentGold) : kTextMuted, DT_CENTER);
+        COLORREF fill = kCtlWell, tc = kCtlTextOff;
+        if (restockOk) {
+            fill = hov ? RGB(0x54, 0x50, 0x4A) : kCtlSel;
+            tc = kCtlTextOn;
+        }
+        DrawRoundRect(dc, btn, S(4), fill, CLR_INVALID, 0);
+        DrawText1(dc, L"立即补货 · 芬利与全部商人", btn, g.fSmall, tc, DT_CENTER);
         AddHit(H_RESTOCK, btn, 0, restockOk);
-    }
-
-    // -------- Radar card
-    {
-        FillBox(dc, L.radar, kBgCard, kBorderSubtle, 1);
-        DrawSectionTitle(dc, L.radar.left + S(12), L.radar.top + S(8), L"附近捷径");
-        {
-            wchar_t info[128]{};
-            if (!g.snap.inWorld) swprintf(info, 128, L"等待进入世界");
-            else if (!g.snap.shortcuts) swprintf(info, 128, L"雷达初始化中…");
-            else if (g.snap.heroPosValid) swprintf(info, 128, L"%zu 项 · (%.0f, %.0f)",
-                                                   g.rows.size(), static_cast<double>(g.snap.heroPosX),
-                                                   static_cast<double>(g.snap.heroPosZ));
-            else swprintf(info, 128, L"%zu 项", g.rows.size());
-            RECT irc{L.radar.left + S(110), L.radar.top + S(8), L.radar.right - S(12), L.radar.top + S(28)};
-            DrawText1(dc, info, irc, g.fSmall, kTextMutedLift, DT_RIGHT);
-        }
-
-        RECT list{L.radar.left + S(9), L.radar.top + S(32), L.radar.right - S(9), L.radar.bottom - S(8)};
-        g.radarList = list;
-        FillBox(dc, list, kBgInput, kBorderSubtle, 1);
-        RECT inner{list.left + S(8), list.top + S(4), list.right - S(10), list.bottom - S(4)};
-        const int rowH = S(26);
-        const int vis = std::max(1, static_cast<int>(inner.bottom - inner.top) / rowH);
-        g.radarVisibleRows = vis;
-        g.radarScroll = std::clamp(g.radarScroll, 0, std::max(0, static_cast<int>(g.rows.size()) - vis));
-
-        if (g.rows.empty()) {
-            const wchar_t* msg = !g.snap.inWorld ? L"进入世界后显示附近捷径" :
-                (!g.snap.shortcuts ? L"雷达初始化中…" : L"120 米内没有捷径");
-            DrawText1(dc, msg, list, g.fSmall, kTextMuted, DT_CENTER);
-        } else {
-            for (int i = 0; i < vis; ++i) {
-                const int idx = g.radarScroll + i;
-                if (idx >= static_cast<int>(g.rows.size())) break;
-                const auto& r = g.rows[static_cast<size_t>(idx)];
-                const int ry = inner.top + i * rowH;
-                RECT rr{inner.left, ry, inner.right, ry + rowH};
-                if (i % 2 == 1) {
-                    HBRUSH alt = CreateSolidBrush(kBgRowAlt);
-                    FillRect(dc, &rr, alt);
-                    DeleteObject(alt);
-                }
-                wchar_t db[32]{};
-                swprintf(db, 32, L"%5.1fm", static_cast<double>(r.dist));
-                RECT drc{rr.left + S(2), ry, rr.left + S(54), ry + rowH};
-                DrawText1(dc, db, drc, g.fMono, kAccentGold, DT_LEFT);
-                RECT drrc{rr.left + S(56), ry, rr.left + S(82), ry + rowH};
-                DrawText1(dc, r.dir, drrc, g.fSmall, kTextSecondary, DT_LEFT);
-                RECT nrc{rr.left + S(84), ry, rr.right - S(46), ry + rowH};
-                DrawText1(dc, r.desc, nrc, g.fBody, kTextPrimary, DT_LEFT | DT_END_ELLIPSIS);
-                const wchar_t* state = r.state == 1 ? L"已开" : (r.state == 2 ? L"锁定" : L"未开");
-                const COLORREF scol = r.state == 1 ? kAccentSage : (r.state == 2 ? kTextAlert : kTextMutedLift);
-                RECT src{rr.right - S(44), ry, rr.right - S(2), ry + rowH};
-                DrawText1(dc, state, src, g.fSmall, scol, DT_RIGHT);
-            }
-            if (static_cast<int>(g.rows.size()) > vis) {
-                const int trackX = list.right - S(5);
-                const int trackTop = list.top + S(6), trackBot = list.bottom - S(6);
-                FillBox(dc, {trackX, trackTop, trackX + S(2), trackBot}, kBorderSubtle, kBorderSubtle, 0);
-                const int thumbH = std::max(S(16), (trackBot - trackTop) * vis / static_cast<int>(g.rows.size()));
-                const int maxScroll = static_cast<int>(g.rows.size()) - vis;
-                const int thumbY = trackTop + (trackBot - trackTop - thumbH) * g.radarScroll / std::max(1, maxScroll);
-                FillBox(dc, {trackX, thumbY, trackX + S(2), thumbY + thumbH}, kAccentGold, kAccentGold, 0);
-            }
-        }
-    }
-
-    // -------- Toast
-    if (!g.snap.lastActionMessage.empty()) {
-        DrawText1(dc, g.snap.lastActionMessage, L.toast, g.fSmall,
-                  g.snap.lastActionSuccess ? kAccentSage : kTextAlert, DT_LEFT | DT_END_ELLIPSIS);
-    }
-
-    // -------- Footer
-    {
-        RECT fr{L.footer.left, L.footer.top, L.footer.right - S(44), L.footer.bottom};
-        DrawText1(dc, L"MoonKnight (Venompool888 / venompool) · 免费 · 严禁倒卖", fr, g.fSmall, kTextMuted, DT_LEFT);
-        RECT vr{L.footer.right - S(46), L.footer.top, L.footer.right, L.footer.bottom};
-        DrawText1(dc, L"v0.4.6", vr, g.fMono, kTextMuted, DT_RIGHT);
     }
 }
 
-// ------------------------------------------------------------------ actions
+void DrawRadar(HDC dc, const Layout& L) {
+    RECT hdr = L.radarHeader;
+    DrawText1(dc, L"附近捷径", hdr, g.fSection, kTextPrimary, DT_LEFT);
+    if (g.snap.inWorld && g.snap.shortcuts) {
+        wchar_t info[64]{};
+        swprintf(info, 64, L"%zu 项", g.rows.size());
+        DrawText1(dc, info, hdr, g.fSmall, kCtlLabel, DT_RIGHT);
+    }
 
+    RECT list = L.radarList;
+    DrawRoundRect(dc, list, S(4), kRadarWell, CLR_INVALID, 0);
+
+    RECT inner{list.left + S(8), list.top + S(4), list.right - S(10), list.bottom - S(4)};
+    const int rowH = S(RADAR_ROW_H);
+    const int vis = RADAR_ROWS;
+    const int total = static_cast<int>(g.rows.size());
+    g.radarScroll = std::clamp(g.radarScroll, 0, std::max(0, total - vis));
+
+    if (total == 0) {
+        std::wstring msg;
+        if (!g.snap.connected) msg = L"未连接游戏";
+        else if (!g.snap.inWorld) msg = L"等待进入世界";
+        else if (!g.snap.realmWriteAllowed) msg = L"共享 / 联机模式 · 雷达不可用";
+        else if (!g.snap.shortcuts) msg = L"雷达初始化中…";
+        else msg = L"120 米内没有捷径";
+        DrawText1(dc, msg, list, g.fSmall, kCtlLabel, DT_CENTER);
+    } else {
+        const int saved = SaveDC(dc);
+        IntersectClipRect(dc, inner.left, inner.top, inner.right, inner.bottom);
+        const int rowW = inner.right - inner.left;
+        for (int i = 0; i < vis; ++i) {
+            const int idx = g.radarScroll + i;
+            if (idx >= total) break;
+            const auto& r = g.rows[static_cast<size_t>(idx)];
+            const int ry = inner.top + i * rowH;
+            const RECT row{inner.left, ry, inner.right, ry + rowH};
+            wchar_t db[32]{};
+            swprintf(db, 32, L"%.1fm", static_cast<double>(r.dist));
+            DrawText1(dc, db, RECT{row.left, ry, row.left + S(44), ry + rowH}, g.fMono, kAccentGold, DT_LEFT);
+            DrawText1(dc, r.dir, RECT{row.left + S(46), ry, row.left + S(66), ry + rowH}, g.fSmall, kCtlLabel, DT_LEFT);
+            DrawText1(dc, r.desc, RECT{row.left + S(68), ry, row.left + rowW - S(42), ry + rowH},
+                      g.fBody, kTextPrimary, DT_LEFT | DT_END_ELLIPSIS);
+            const wchar_t* state = r.state == 1 ? L"已开" : (r.state == 2 ? L"锁定" : L"未开");
+            const COLORREF scol = r.state == 1 ? kAccentSage : (r.state == 2 ? kTextAlert : kCtlLabel);
+            DrawText1(dc, state, RECT{row.right - S(38), ry, row.right, ry + rowH}, g.fSmall, scol, DT_RIGHT);
+        }
+        RestoreDC(dc, saved);
+
+        if (total > vis) {
+            const int trackX = list.right - S(6);
+            const int trackTop = list.top + S(6), trackBot = list.bottom - S(6);
+            FillSolidRect(dc, RECT{trackX, trackTop, trackX + S(2), trackBot}, kCtlSelDim);
+            const int thumbH = std::max(S(14), (trackBot - trackTop) * vis / total);
+            const int maxScroll = total - vis;
+            const int thumbY = trackTop + (trackBot - trackTop - thumbH) * g.radarScroll / std::max(1, maxScroll);
+            FillSolidRect(dc, RECT{trackX, thumbY, trackX + S(2), thumbY + thumbH}, kAccentGold);
+        }
+    }
+
+    // Transient action feedback floats over the bottom of the radar surface.
+    if (!g.snap.lastActionMessage.empty()) {
+        RECT pill{list.left + S(8), list.bottom - S(26), list.right - S(8), list.bottom - S(6)};
+        DrawRoundRect(dc, pill, S(4), RGB(0x26, 0x22, 0x1E), CLR_INVALID, 0);
+        RECT trc{pill.left + S(8), pill.top, pill.right - S(8), pill.bottom};
+        DrawText1(dc, g.snap.lastActionMessage, trc, g.fSmall,
+                  g.snap.lastActionSuccess ? kAccentSage : kTextAlert, DT_CENTER | DT_END_ELLIPSIS);
+    }
+}
+
+// ------------------------------------------------------------------ paint
+void PaintAll(HDC dc, const RECT& cr) {
+    const int W = cr.right - cr.left;
+    g.hits.clear();
+
+    FillSolidRect(dc, cr, kBgWindow);
+    const Layout L = ComputeLayout();
+
+    // -------- Title bar (also the window drag strip)
+    {
+        COLORREF dot = kCtlTextDim;
+        if (g.snap.connected) {
+            if (g.snap.inWorld) dot = g.snap.realmWriteAllowed ? kAccentSage : kAccentAmber;
+            else dot = kAccentAmber;
+        }
+        FillCircle(dc, L.title.left + S(16), S(15), S(3), dot, dot);
+
+        RECT trc{S(25), 0, L.pin.left - S(4), S(TITLE_H)};
+        DrawText1(dc, L"NRFW 精简版", trc, g.fTitle, kTextPrimary, DT_LEFT);
+
+        const bool pinHov = IsHover(H_PIN, 0);
+        DrawRoundRect(dc, L.pin, S(4),
+                      g.topmost ? kAccentGoldDim : (pinHov ? kCtlHover : CLR_INVALID), CLR_INVALID, 0);
+        DrawText1(dc, g.topmost ? L"已置顶" : L"置顶", L.pin, g.fSmall,
+                  g.topmost ? kAccentGold : (pinHov ? kCtlTextOn : kCtlLabel), DT_CENTER);
+        AddHit(H_PIN, L.pin, 0, true);
+
+        const bool closeHov = IsHover(H_CLOSE, 0);
+        if (closeHov) DrawRoundRect(dc, L.close, S(4), RGB(0x5A, 0x2E, 0x2B), CLR_INVALID, 0);
+        DrawText1(dc, L"×", L.close, g.fTitle, closeHov ? kTextPrimary : kCtlLabel, DT_CENTER);
+        AddHit(H_CLOSE, L.close, 0, true);
+
+        DrawHairline(dc, 0, W, L.title.bottom - S(1));
+    }
+
+    // -------- Radar (the only content visible at rest)
+    DrawRadar(dc, L);
+
+    // -------- Collapsible drawers
+    DrawExpander(dc, L.expCombat, L"锁血 · 倍率", g.expandCombat, H_EXP_COMBAT);
+    AddHit(H_EXP_COMBAT, L.expCombat, 0, true);
+    if (g.expandCombat) DrawCombatContent(dc, L.combatContent);
+
+    DrawExpander(dc, L.expWorld, L"天气 · 时间 · 补货", g.expandWorld, H_EXP_WORLD);
+    AddHit(H_EXP_WORLD, L.expWorld, 0, true);
+    if (g.expandWorld) DrawWorldContent(dc, L.worldContent);
+
+    // -------- Footer (attribution stays visible at all times)
+    {
+        RECT fr = L.footer;
+        DrawText1(dc, L"MoonKnight (Venompool888) · 免费 · 严禁倒卖", fr, g.fTiny, kCtlTextDim, DT_LEFT);
+        RECT vr{fr.right - S(44), fr.top, fr.right, fr.bottom};
+        DrawText1(dc, L"v0.4.6", vr, g.fTiny, kCtlTextDim, DT_RIGHT);
+    }
+
+    // Thin outline keeps the frameless popup readable over bright game scenes.
+    HBRUSH frame = CreateSolidBrush(RGB(0x2A, 0x26, 0x22));
+    FrameRect(dc, &cr, frame);
+    DeleteObject(frame);
+}
+
+// ------------------------------------------------------------------ actions
 void ApplySliderFromCursor(int cx) {
     if (g.timeTrack.right <= g.timeTrack.left) return;
     const float frac = std::clamp(static_cast<float>(cx - g.timeTrack.left) /
@@ -661,13 +778,31 @@ void ApplySliderFromCursor(int cx) {
     }
 }
 
+void ToggleDrawer(bool& flag) {
+    flag = !flag;
+    g.hoverId = H_NONE;
+    g.hoverArg = 0;
+    g.hits.clear();
+    ResizeToContent();
+    InvalidateRect(g.hwnd, nullptr, FALSE);
+}
+
 void Activate(int id, int arg) {
     if (!g.engine) return;
     const auto snap = g.engine->GetSnapshot();
-    if (id == H_TOPMOST) {
+    if (id == H_PIN) {
         g.topmost = !g.topmost;
         SetWindowPos(g.hwnd, g.topmost ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    } else if (id == H_CLOSE) {
+        PostMessageW(g.hwnd, WM_CLOSE, 0, 0);
+        return;
+    } else if (id == H_EXP_COMBAT) {
+        ToggleDrawer(g.expandCombat);
+        return;
+    } else if (id == H_EXP_WORLD) {
+        ToggleDrawer(g.expandWorld);
+        return;
     } else if (id == H_LOCK) {
         g.cfg.lockHp = !g.cfg.lockHp;
         SaveConfig();
@@ -702,11 +837,10 @@ void Activate(int id, int arg) {
     InvalidateRect(g.hwnd, nullptr, FALSE);
 }
 
-int HitTest(int x, int y, bool* enabledOut = nullptr) {
+int HitTest(int x, int y) {
     for (auto it = g.hits.rbegin(); it != g.hits.rend(); ++it) {
         if (x >= it->rc.left && x < it->rc.right && y >= it->rc.top && y < it->rc.bottom) {
-            if (enabledOut) *enabledOut = it->enabled;
-            return it->id;
+            return it->enabled ? it->id : H_NONE;
         }
     }
     return H_NONE;
@@ -727,8 +861,19 @@ void RefreshHover(int x, int y) {
     }
 }
 
-// ------------------------------------------------------------------ wndproc
+void ApplyWindowChrome(HWND hwnd) {
+    using SetAttrFn = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
+    static HMODULE dwm = LoadLibraryExW(L"dwmapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    static SetAttrFn setAttr = dwm
+        ? reinterpret_cast<SetAttrFn>(GetProcAddress(dwm, "DwmSetWindowAttribute")) : nullptr;
+    if (!setAttr) return;
+    const DWORD round = 2; // DWMWCP_ROUND (Windows 11; ignored elsewhere)
+    setAttr(hwnd, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, &round, sizeof(round));
+    const COLORREF border = RGB(0x2A, 0x26, 0x22);
+    setAttr(hwnd, 34 /* DWMWA_BORDER_COLOR */, &border, sizeof(border));
+}
 
+// ------------------------------------------------------------------ wndproc
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE: {
@@ -736,11 +881,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g.dpi = GetDpiForWindow(hwnd);
         if (g.dpi == 0) g.dpi = 96;
         CreateFonts();
-        // Size the window from the window's own DPI so per-monitor scaling never clips the layout.
-        RECT want{0, 0, S(422), S(648)};
-        AdjustWindowRect(&want, GetWindowLongW(hwnd, GWL_STYLE), FALSE);
-        SetWindowPos(hwnd, nullptr, 0, 0, want.right - want.left, want.bottom - want.top,
-                     SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        ApplyWindowChrome(hwnd);
+        PlaceWindowInitially();
         SetTimer(hwnd, 1, 100, nullptr);
         return 0;
     }
@@ -748,9 +890,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g.dpi = HIWORD(wp);
         CreateFonts();
         const RECT* suggested = reinterpret_cast<const RECT*>(lp);
-        if (suggested) SetWindowPos(hwnd, nullptr, suggested->left, suggested->top,
-                                    suggested->right - suggested->left, suggested->bottom - suggested->top,
-                                    SWP_NOZORDER | SWP_NOACTIVATE);
+        const int w = S(WIN_W), h = static_cast<int>(DesiredHeight());
+        if (suggested) {
+            SetWindowPos(hwnd, nullptr, suggested->left, suggested->top, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        } else {
+            ResizeToContent();
+        }
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     }
@@ -816,19 +961,19 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             POINT pt{};
             GetCursorPos(&pt);
             ScreenToClient(hwnd, &pt);
-            if (g.draggingTime || (HitTest(pt.x, pt.y) != H_NONE && g.hoverId != H_NONE)) {
+            if (g.draggingTime || HitTest(pt.x, pt.y) != H_NONE) {
                 SetCursor(LoadCursorW(nullptr, IDC_HAND));
                 return TRUE;
             }
+            SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+            return TRUE;
         }
         break;
     }
     case WM_LBUTTONDOWN: {
         const int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
-        bool enabled = false;
         for (auto it = g.hits.rbegin(); it != g.hits.rend(); ++it) {
             if (x >= it->rc.left && x < it->rc.right && y >= it->rc.top && y < it->rc.bottom) {
-                enabled = it->enabled;
                 if (!it->enabled) return 0;
                 if (it->id == H_TIME) {
                     g.draggingTime = true;
@@ -841,8 +986,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
         }
-        (void)enabled;
-        SetFocus(hwnd);
+        // Any blank area drags the frameless window.
+        ReleaseCapture();
+        SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
         return 0;
     }
     case WM_LBUTTONUP:
@@ -865,13 +1011,21 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             InvalidateRect(hwnd, nullptr, FALSE);
         }
         return 0;
+    case WM_EXITSIZEMOVE: {
+        RECT wr{};
+        if (GetWindowRect(hwnd, &wr)) {
+            g.cfg.posX = wr.left;
+            g.cfg.posY = wr.top;
+            SaveConfig();
+        }
+        return 0;
+    }
     case WM_MOUSEWHEEL: {
         const int delta = GET_WHEEL_DELTA_WPARAM(wp);
         const int notches = delta / WHEEL_DELTA;
         if (notches != 0 && !g.rows.empty()) {
-            g.radarScroll -= notches * 2;
-            const int maxScroll = std::max(0, static_cast<int>(g.rows.size()) - std::max(1, g.radarVisibleRows));
-            g.radarScroll = std::clamp(g.radarScroll, 0, maxScroll);
+            g.radarScroll = std::clamp(g.radarScroll - notches * 2, 0,
+                                       std::max(0, static_cast<int>(g.rows.size()) - RADAR_ROWS));
             InvalidateRect(hwnd, nullptr, FALSE);
         }
         return 0;
@@ -911,14 +1065,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     wc.lpszClassName = L"NrfwSlimTrainer";
     if (!RegisterClassExW(&wc)) return 1;
 
-    const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
     const UINT sysDpi = GetDpiForSystem() ? GetDpiForSystem() : 96;
-    RECT rc{0, 0, MulDiv(422, static_cast<int>(sysDpi), 96), MulDiv(648, static_cast<int>(sysDpi), 96)};
-    AdjustWindowRect(&rc, style, FALSE);
-    HWND hwnd = CreateWindowExW(0, wc.lpszClassName,
-                                L"NRFW 精简版 v0.4.6 · 弹反/天气/锁血/捷径",
-                                style, CW_USEDEFAULT, CW_USEDEFAULT,
-                                rc.right - rc.left, rc.bottom - rc.top,
+    const int initW = MulDiv(WIN_W, static_cast<int>(sysDpi), 96);
+    const int initH = MulDiv(ComputeLayout().totalH, static_cast<int>(sysDpi), 96);
+    HWND hwnd = CreateWindowExW(WS_EX_APPWINDOW, wc.lpszClassName,
+                                L"NRFW 精简版 v0.4.6 · 捷径雷达",
+                                WS_POPUP, CW_USEDEFAULT, CW_USEDEFAULT, initW, initH,
                                 nullptr, nullptr, hInst, nullptr);
     if (!hwnd) return 1;
 
