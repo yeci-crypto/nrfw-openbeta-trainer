@@ -36,11 +36,9 @@ namespace {
 
 // ------------------------------------------------------------------ metrics
 constexpr int WIN_W = 300;
-constexpr int PAD = 12;
-constexpr int RADAR_ROWS = 6;
+constexpr int RADAR_ROWS = 6;                 // default placeholder row count when no shortcuts
 constexpr int RADAR_ROW_H = 21;
 constexpr int RADAR_STRIP_H = 20; // short strip for the small corner icon buttons
-constexpr int RADAR_H = RADAR_STRIP_H + RADAR_ROWS * RADAR_ROW_H + 4;
 constexpr int COMBAT_H = 152;
 constexpr int WORLD_H = 134;
 constexpr int CONTENT_H = COMBAT_H + WORLD_H;
@@ -78,8 +76,7 @@ constexpr COLORREF kCtlTextOff = RGB(0x8A, 0x87, 0x88); // disabled label
 constexpr COLORREF kCtlTextDim = RGB(0xB8, 0x96, 0x84); // disabled selected label
 constexpr COLORREF kSwitchOff  = RGB(0x3A, 0x39, 0x3B); // switch track (off)
 constexpr COLORREF kSwitchKnob = RGB(0xFF, 0xFF, 0xFF); // square switch knob
-constexpr COLORREF kScrollTrk  = RGB(0x3A, 0x37, 0x38); // radar scrollbar track
-constexpr COLORREF kRadarWell  = RGB(0x20, 0x1E, 0x20); // radar surface
+constexpr COLORREF kRadarWell  = RGB(0x20, 0x1E, 0x20); // translucent settings plate
 
 enum HitId : int {
     H_NONE = 0,
@@ -142,9 +139,8 @@ struct App {
     ULONGLONG lastRadarRefreshMs = 0;
 
     std::vector<RadarRow> rows;
-    uint64_t lastShortcutsRev = ~0ULL;
-    int radarScroll = 0;
 
+    uint64_t lastShortcutsRev = ~0ULL;
     uint64_t weatherAppliedRev = 0;
     uint64_t timeAppliedRev = 0;
 };
@@ -271,26 +267,29 @@ std::wstring CompassText(float dx, float dz) {
     return std::wstring(ew) + ns;
 }
 
-void RebuildRadarRows() {
-    const int keepScroll = g.radarScroll;
+// Rebuilds the nearby-shortcut rows; returns true when the row count changed
+// (which changes the adaptive map height and therefore the window height).
+bool RebuildRadarRows() {
+    const size_t oldCount = g.rows.size();
     g.rows.clear();
-    g.radarScroll = keepScroll;
-    if (!g.snap.shortcuts) { g.radarScroll = 0; return; }
-    std::vector<const ShortcutSnapshot*> picked;
-    for (const auto& sc : *g.snap.shortcuts) {
-        if (sc.distance <= 120.0f) picked.push_back(&sc);
+    if (g.snap.shortcuts) {
+        std::vector<const ShortcutSnapshot*> picked;
+        for (const auto& sc : *g.snap.shortcuts) {
+            if (sc.distance <= 120.0f) picked.push_back(&sc);
+        }
+        std::sort(picked.begin(), picked.end(), [](const ShortcutSnapshot* a, const ShortcutSnapshot* b) {
+            return a->distance < b->distance;
+        });
+        for (const ShortcutSnapshot* sc : picked) {
+            RadarRow r{};
+            r.dist = sc->distance;
+            r.dir = CompassText(sc->dx, sc->dz);
+            r.desc = sc->descZh.empty() ? (sc->zoneZh.empty() ? L"捷径" : sc->zoneZh) : sc->descZh;
+            r.state = sc->isOpen ? 1 : (sc->isDisabled ? 2 : 0);
+            g.rows.push_back(std::move(r));
+        }
     }
-    std::sort(picked.begin(), picked.end(), [](const ShortcutSnapshot* a, const ShortcutSnapshot* b) {
-        return a->distance < b->distance;
-    });
-    for (const ShortcutSnapshot* sc : picked) {
-        RadarRow r{};
-        r.dist = sc->distance;
-        r.dir = CompassText(sc->dx, sc->dz);
-        r.desc = sc->descZh.empty() ? (sc->zoneZh.empty() ? L"捷径" : sc->zoneZh) : sc->descZh;
-        r.state = sc->isOpen ? 1 : (sc->isDisabled ? 2 : 0);
-        g.rows.push_back(std::move(r));
-    }
+    return g.rows.size() != oldCount;
 }
 
 void SendSlimMerits(const LiveSnapshot& s) {
@@ -343,9 +342,15 @@ struct Layout {
     int totalH = 0;
 };
 
+int RadarRowsShown() {
+    const int n = static_cast<int>(g.rows.size());
+    return n > 0 ? n : RADAR_ROWS; // empty list keeps the default placeholder height
+}
+
 Layout ComputeLayout() {
     Layout L{};
-    L.radar = Sc(0, 0, WIN_W, RADAR_H);
+    const int radarH = RADAR_STRIP_H + RadarRowsShown() * RADAR_ROW_H;
+    L.radar = Sc(0, 0, WIN_W, radarH);
 
     // Three small icon buttons live inside the map's top-right corner.
     const int btn = 16, btnGap = 2, btnTop = 2;
@@ -356,10 +361,11 @@ Layout ComputeLayout() {
     const int expR = pinL - btnGap, expL = expR - btn;
     L.expand = Sc(expL, btnTop, expR, btnTop + btn);
 
-    int y = RADAR_H;
+    // The settings plate sits flush under the map and spans the full width/height.
+    int y = radarH;
     if (g.expandSettings) {
-        L.content = Sc(PAD, y + 8, WIN_W - PAD, y + 8 + CONTENT_H);
-        y += 8 + CONTENT_H + 8;
+        L.content = Sc(0, y, WIN_W, y + CONTENT_H);
+        y += CONTENT_H;
     }
     L.totalH = y;
     return L;
@@ -606,42 +612,55 @@ void DrawSettings(HDC dc, const RECT& c) {
     DrawWorldBlock(dc, world);
 }
 
+// Text drawn with a soft dark 1px outline (dark RGB -> half-opaque shadow) beneath
+// the opaque foreground, so the map stays readable directly over any game scene.
+void DrawTextShadowed(HDC dc, const std::wstring& text, RECT rc, HFONT font, COLORREF color, UINT flags) {
+    const int d = S(1);
+    const COLORREF shadow = RGB(0x22, 0x22, 0x22);
+    DrawText1(dc, text, RECT{rc.left - d, rc.top, rc.right - d, rc.bottom}, font, shadow, flags);
+    DrawText1(dc, text, RECT{rc.left + d, rc.top, rc.right + d, rc.bottom}, font, shadow, flags);
+    DrawText1(dc, text, RECT{rc.left, rc.top - d, rc.right, rc.bottom - d}, font, shadow, flags);
+    DrawText1(dc, text, RECT{rc.left, rc.top + d, rc.right, rc.bottom + d}, font, shadow, flags);
+    DrawText1(dc, text, rc, font, color, flags);
+}
+
 void DrawRadar(HDC dc, const Layout& L) {
+    // Map background is left fully transparent; only text/icons are drawn.
     RECT list = L.radar;
-    FillSolidRect(dc, list, kRadarWell);
-    {
-        HBRUSH brd = CreateSolidBrush(RGB(0x28, 0x26, 0x28));
-        FrameRect(dc, &list, brd);
-        DeleteObject(brd);
-    }
 
     // Icon buttons overlaid on the map's top-right corner (neutral, no accent).
     {
+        const COLORREF iconCol = RGB(0xE8, 0xE5, 0xE5);
+        const COLORREF iconHover = RGB(0xFF, 0xFF, 0xFF);
+        const COLORREF iconShadow = RGB(0x22, 0x22, 0x22);
+        const int d = S(1);
+
+        const int ex = (L.expand.left + L.expand.right) / 2, ey = (L.expand.top + L.expand.bottom) / 2;
         const bool expHov = IsHover(H_EXPAND, 0);
         if (expHov) FillSolidRect(dc, L.expand, kCtlHover);
-        DrawExpandIcon(dc, (L.expand.left + L.expand.right) / 2, (L.expand.top + L.expand.bottom) / 2,
-                       g.expandSettings, expHov ? kCtlTextOn : kCtlLabel);
+        DrawExpandIcon(dc, ex + d, ey + d, g.expandSettings, iconShadow);
+        DrawExpandIcon(dc, ex, ey, g.expandSettings, expHov ? iconHover : iconCol);
         AddHit(H_EXPAND, L.expand, 0, true);
 
+        const int px = (L.pin.left + L.pin.right) / 2, py = (L.pin.top + L.pin.bottom) / 2;
         const bool pinHov = IsHover(H_PIN, 0);
         if (pinHov) FillSolidRect(dc, L.pin, kCtlHover);
-        DrawPinIcon(dc, (L.pin.left + L.pin.right) / 2, (L.pin.top + L.pin.bottom) / 2,
-                    g.topmost, pinHov ? kCtlTextOn : kCtlLabel);
+        DrawPinIcon(dc, px + d, py + d, g.topmost, iconShadow);
+        DrawPinIcon(dc, px, py, g.topmost, pinHov ? iconHover : iconCol);
         AddHit(H_PIN, L.pin, 0, true);
 
+        const int cx = (L.close.left + L.close.right) / 2, cy = (L.close.top + L.close.bottom) / 2;
         const bool closeHov = IsHover(H_CLOSE, 0);
         if (closeHov) FillSolidRect(dc, L.close, kCtlHover);
-        DrawCloseIcon(dc, (L.close.left + L.close.right) / 2, (L.close.top + L.close.bottom) / 2,
-                      closeHov ? kCtlTextOn : kCtlLabel);
+        DrawCloseIcon(dc, cx + d, cy + d, iconShadow);
+        DrawCloseIcon(dc, cx, cy, closeHov ? iconHover : iconCol);
         AddHit(H_CLOSE, L.close, 0, true);
     }
 
-    RECT inner{list.left + S(8), list.top + S(RADAR_STRIP_H), list.right - S(10), list.bottom - S(4)};
+    RECT inner{list.left + S(8), list.top + S(RADAR_STRIP_H), list.right - S(10), list.bottom};
     RECT msgR{list.left, list.top + S(RADAR_STRIP_H), list.right, list.bottom};
     const int rowH = S(RADAR_ROW_H);
-    const int vis = RADAR_ROWS;
     const int total = static_cast<int>(g.rows.size());
-    g.radarScroll = std::clamp(g.radarScroll, 0, std::max(0, total - vis));
 
     if (total == 0) {
         std::wstring msg;
@@ -650,41 +669,31 @@ void DrawRadar(HDC dc, const Layout& L) {
         else if (!g.snap.realmWriteAllowed) msg = L"共享 / 联机模式 · 雷达不可用";
         else if (!g.snap.shortcuts) msg = L"雷达初始化中…";
         else msg = L"120 米内没有捷径";
-        DrawText1(dc, msg, msgR, g.fSmall, kCtlLabel, DT_CENTER);
+        DrawTextShadowed(dc, msg, msgR, g.fSmall, kCtlLabel, DT_CENTER);
     } else {
         const int saved = SaveDC(dc);
         IntersectClipRect(dc, inner.left, inner.top, inner.right, inner.bottom);
         const int rowW = inner.right - inner.left;
-        for (int i = 0; i < vis; ++i) {
-            const int idx = g.radarScroll + i;
-            if (idx >= total) break;
-            const auto& r = g.rows[static_cast<size_t>(idx)];
+        for (int i = 0; i < total; ++i) {
+            const auto& r = g.rows[static_cast<size_t>(i)];
             const int ry = inner.top + i * rowH;
             const RECT row{inner.left, ry, inner.right, ry + rowH};
             wchar_t db[32]{};
             swprintf(db, 32, L"%.1fm", static_cast<double>(r.dist));
-            DrawText1(dc, db, RECT{row.left, ry, row.left + S(44), ry + rowH}, g.fMono, kAccent, DT_LEFT);
-            DrawText1(dc, r.dir, RECT{row.left + S(46), ry, row.left + S(66), ry + rowH}, g.fSmall, kCtlLabel, DT_LEFT);
-            DrawText1(dc, r.desc, RECT{row.left + S(68), ry, row.left + rowW - S(42), ry + rowH},
-                      g.fBody, kTextPrimary, DT_LEFT | DT_END_ELLIPSIS);
+            DrawTextShadowed(dc, db, RECT{row.left, ry, row.left + S(44), ry + rowH}, g.fMono, kAccent, DT_LEFT);
+            DrawTextShadowed(dc, r.dir, RECT{row.left + S(46), ry, row.left + S(66), ry + rowH},
+                             g.fSmall, kCtlLabel, DT_LEFT);
+            DrawTextShadowed(dc, r.desc, RECT{row.left + S(68), ry, row.left + rowW - S(42), ry + rowH},
+                             g.fBody, kTextPrimary, DT_LEFT | DT_END_ELLIPSIS);
             const wchar_t* state = r.state == 1 ? L"已开" : (r.state == 2 ? L"锁定" : L"未开");
             const COLORREF scol = r.state == 1 ? kAccentSage : (r.state == 2 ? kTextAlert : kCtlLabel);
-            DrawText1(dc, state, RECT{row.right - S(38), ry, row.right, ry + rowH}, g.fSmall, scol, DT_RIGHT);
+            DrawTextShadowed(dc, state, RECT{row.right - S(38), ry, row.right, ry + rowH},
+                             g.fSmall, scol, DT_RIGHT);
         }
         RestoreDC(dc, saved);
-
-        if (total > vis) {
-            const int trackX = list.right - S(6);
-            const int trackTop = list.top + S(RADAR_STRIP_H), trackBot = list.bottom - S(4);
-            FillSolidRect(dc, RECT{trackX, trackTop, trackX + S(2), trackBot}, kScrollTrk);
-            const int thumbH = std::max(S(14), (trackBot - trackTop) * vis / total);
-            const int maxScroll = total - vis;
-            const int thumbY = trackTop + (trackBot - trackTop - thumbH) * g.radarScroll / std::max(1, maxScroll);
-            FillSolidRect(dc, RECT{trackX, thumbY, trackX + S(2), thumbY + thumbH}, kAccent);
-        }
     }
 
-    // Transient action feedback floats over the bottom of the radar surface.
+    // Transient action feedback floats over the bottom of the map.
     if (!g.snap.lastActionMessage.empty()) {
         RECT pill{list.left + S(8), list.bottom - S(26), list.right - S(8), list.bottom - S(6)};
         FillSolidRect(dc, pill, RGB(0x27, 0x25, 0x27));
@@ -698,7 +707,9 @@ void DrawRadar(HDC dc, const Layout& L) {
 void PaintAll(HDC dc, const RECT& cr) {
     g.hits.clear();
 
-    FillSolidRect(dc, cr, kBgWindow);
+    // Near-zero alpha everywhere keeps the whole frameless window hit-testable/draggable
+    // while the map area is visually fully transparent.
+    FillSolidRect(dc, cr, RGB(1, 1, 1));
     const Layout L = ComputeLayout();
 
     // Radar fills the window; its top-right corner carries the icon buttons.
@@ -752,7 +763,7 @@ void Present() {
         int m = p[0];
         if (p[1] > m) m = p[1];
         if (p[2] > m) m = p[2];
-        int a = m * 4; // dark surfaces ~30-55% opaque; any text/mark (max channel >= 90) becomes fully opaque
+        int a = m * 4; // nearly-black base ~1.6%, map transparent, plates ~30-56%, any text/mark opaque
         if (a > 255) a = 255;
         p[3] = static_cast<unsigned char>(a);
     }
@@ -889,7 +900,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SendSlimMerits(g.snap);
             if (g.snap.shortcutsRevision != g.lastShortcutsRev) {
                 g.lastShortcutsRev = g.snap.shortcutsRevision;
-                RebuildRadarRows();
+                if (RebuildRadarRows()) ResizeToContent();
             }
             const ULONGLONG now = GetTickCount64();
             if (g.snap.inWorld && now - g.lastRadarRefreshMs >= 900) {
@@ -957,16 +968,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g.cfg.posX = wr.left;
             g.cfg.posY = wr.top;
             SaveConfig();
-        }
-        return 0;
-    }
-    case WM_MOUSEWHEEL: {
-        const int delta = GET_WHEEL_DELTA_WPARAM(wp);
-        const int notches = delta / WHEEL_DELTA;
-        if (notches != 0 && !g.rows.empty()) {
-            g.radarScroll = std::clamp(g.radarScroll - notches * 2, 0,
-                                       std::max(0, static_cast<int>(g.rows.size()) - RADAR_ROWS));
-            InvalidateRect(hwnd, nullptr, FALSE);
         }
         return 0;
     }
