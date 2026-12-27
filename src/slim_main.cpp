@@ -6,9 +6,10 @@
 // and a compact nearby-shortcut radar. Every other capability is compiled out.
 //
 // Minimal square-cornered frameless overlay: the radar is the only thing shown
-// at rest; every other control sits in one drawer toggled from the title bar.
-// Switches use a rose track with a square knob; option groups use flat neutral
-// segmented cells with a rose selected cell.
+// at rest; every other control sits in one drawer toggled from the map corner.
+// Switches use an orange-red accent track with a square knob; option groups use
+// flat neutral segmented cells with an accent selected cell. The window starts
+// pinned on top; the corner pin icon shows 丅 while pinned, 丄 when unpinned.
 // ============================================================================
 #ifndef NRFW_SLIM_BUILD
 #error "slim_main.cpp is only built with -DNRFW_SLIM_BUILD"
@@ -133,7 +134,7 @@ struct App {
     std::unique_ptr<TrainerEngine> engine;
     SlimConfig cfg;
     LiveSnapshot snap;
-    bool topmost = false;
+    bool topmost = true;
     bool expandSettings = false;
 
     std::vector<Hit> hits;
@@ -445,7 +446,7 @@ void DrawBar(HDC dc, int cx, int cy, int len, int thick, COLORREF col) {
     FillSolidRect(dc, RECT{cx - len / 2, cy - thick / 2, cx - len / 2 + len, cy - thick / 2 + thick}, col);
 }
 
-// Expand icon: plus (horizontal + vertical bar) when collapsed, a single horizontal bar when expanded.
+// Expand icon: horizontal + vertical cross while collapsed, a single horizontal bar while expanded.
 void DrawExpandIcon(HDC dc, int cx, int cy, bool expanded, COLORREF col) {
     const int len = S(11), thick = std::max(1, S(2));
     DrawBar(dc, cx, cy, len, thick, col);
@@ -454,15 +455,20 @@ void DrawExpandIcon(HDC dc, int cx, int cy, bool expanded, COLORREF col) {
     }
 }
 
-// Pin icon: 丅 (top bar + downward stem) over 丄 (bottom bar + upward stem).
-void DrawPinIcon(HDC dc, int cx, int cy, COLORREF col) {
+// Pin icon reflects current state: 丅 (top bar + downward stem) when pinned/topmost,
+// 丄 (bottom bar + upward stem) when not topmost.
+void DrawPinIcon(HDC dc, int cx, int cy, bool pinned, COLORREF col) {
     const int len = S(11), thick = std::max(1, S(2));
     const int stemHalf = std::max(1, S(1));
-    const int topY = cy - S(4), botY = cy + S(4);
-    DrawBar(dc, cx, topY, len, thick, col);
-    DrawBar(dc, cx, botY, len, thick, col);
-    FillSolidRect(dc, RECT{cx - stemHalf, topY, cx + stemHalf, cy - S(1)}, col);
-    FillSolidRect(dc, RECT{cx - stemHalf, cy + S(1), cx + stemHalf, botY}, col);
+    if (pinned) {
+        const int barY = cy - S(4);
+        DrawBar(dc, cx, barY, len, thick, col);
+        FillSolidRect(dc, RECT{cx - stemHalf, barY, cx + stemHalf, cy + S(5)}, col);
+    } else {
+        const int barY = cy + S(4);
+        DrawBar(dc, cx, barY, len, thick, col);
+        FillSolidRect(dc, RECT{cx - stemHalf, cy - S(5), cx + stemHalf, barY}, col);
+    }
 }
 
 void DrawCloseIcon(HDC dc, int cx, int cy, COLORREF col) {
@@ -612,17 +618,15 @@ void DrawRadar(HDC dc, const Layout& L) {
     // Icon buttons overlaid on the map's top-right corner (neutral, no accent).
     {
         const bool expHov = IsHover(H_EXPAND, 0);
-        const bool expLit = expHov || g.expandSettings;
-        if (expLit) FillSolidRect(dc, L.expand, kCtlHover);
+        if (expHov) FillSolidRect(dc, L.expand, kCtlHover);
         DrawExpandIcon(dc, (L.expand.left + L.expand.right) / 2, (L.expand.top + L.expand.bottom) / 2,
-                       g.expandSettings, expLit ? kCtlTextOn : kCtlLabel);
+                       g.expandSettings, expHov ? kCtlTextOn : kCtlLabel);
         AddHit(H_EXPAND, L.expand, 0, true);
 
         const bool pinHov = IsHover(H_PIN, 0);
-        const bool pinLit = pinHov || g.topmost;
-        if (pinLit) FillSolidRect(dc, L.pin, kCtlHover);
+        if (pinHov) FillSolidRect(dc, L.pin, kCtlHover);
         DrawPinIcon(dc, (L.pin.left + L.pin.right) / 2, (L.pin.top + L.pin.bottom) / 2,
-                    pinLit ? kCtlTextOn : kCtlLabel);
+                    g.topmost, pinHov ? kCtlTextOn : kCtlLabel);
         AddHit(H_PIN, L.pin, 0, true);
 
         const bool closeHov = IsHover(H_CLOSE, 0);
@@ -973,6 +977,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     }
     g.engine->SetShortcutsScanEnabled(true);
     ShowWindow(hwnd, nCmdShow);
+    SetWindowPos(hwnd, g.topmost ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     UpdateWindow(hwnd);
 
     MSG msg{};
