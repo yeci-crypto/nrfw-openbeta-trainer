@@ -5,9 +5,10 @@
 // five-step exp/insight/gather multipliers, weather + time + vendor restock,
 // and a compact nearby-shortcut radar. Every other capability is compiled out.
 //
-// Compact frameless overlay: the radar is the only thing shown at rest; all
-// other controls sit inside two collapsible drawers. Switches use an accent
-// track with a square knob, and option groups use neutral segmented controls.
+// Minimal square-cornered frameless overlay: the radar is the only thing shown
+// at rest; every other control sits in one drawer toggled from the title bar.
+// Switches use a rose track with a square knob; option groups use flat neutral
+// segmented cells with a rose selected cell.
 // ============================================================================
 #ifndef NRFW_SLIM_BUILD
 #error "slim_main.cpp is only built with -DNRFW_SLIM_BUILD"
@@ -38,31 +39,32 @@ constexpr int PAD = 12;
 constexpr int TITLE_H = 30;
 constexpr int RADAR_ROWS = 6;
 constexpr int RADAR_ROW_H = 21;
-constexpr int EXP_H = 26;
 constexpr int COMBAT_H = 152;
 constexpr int WORLD_H = 142;
+constexpr int CONTENT_H = COMBAT_H + WORLD_H;
 constexpr int FOOTER_H = 16;
 constexpr int kNoPos = -100000;
 
-// ------------------------------------------------------- flat control palette
-constexpr COLORREF kCtlWell    = RGB(0x21, 0x1E, 0x1B); // segmented container
-constexpr COLORREF kCtlSel     = RGB(0x44, 0x40, 0x3B); // selected segment fill
-constexpr COLORREF kCtlSelDim  = RGB(0x2C, 0x29, 0x25); // selected but disabled
-constexpr COLORREF kCtlHover   = RGB(0x2D, 0x2A, 0x26); // hover wash
-constexpr COLORREF kCtlLabel   = RGB(0xA9, 0xA1, 0x95); // idle option label
-constexpr COLORREF kCtlTextOn  = RGB(0xF4, 0xF0, 0xE7); // active label
-constexpr COLORREF kCtlTextOff = RGB(0x5C, 0x56, 0x4E); // disabled label
-constexpr COLORREF kCtlTextDim = RGB(0x6C, 0x65, 0x5B); // disabled selected label
-constexpr COLORREF kSwitchOff  = RGB(0x39, 0x35, 0x31); // switch track (off)
-constexpr COLORREF kSwitchKnob = RGB(0xF4, 0xF0, 0xE7); // square switch knob
-constexpr COLORREF kRadarWell  = RGB(0x1B, 0x19, 0x17); // radar surface
+// ------------------------------------------------------- flat square palette
+constexpr COLORREF kRose       = RGB(0xF9, 0x18, 0x80); // highlight / active
+constexpr COLORREF kRoseSoft   = RGB(0xFF, 0x55, 0xA4); // rose on dark text
+constexpr COLORREF kRoseDim    = RGB(0x5C, 0x0E, 0x34); // rose fill (pressed pin)
+constexpr COLORREF kCtlWell    = RGB(0x1F, 0x1E, 0x20); // segmented container
+constexpr COLORREF kCtlHover   = RGB(0x2C, 0x2B, 0x2E); // hover wash
+constexpr COLORREF kCtlLabel   = RGB(0xA8, 0xA5, 0xA6); // idle option label
+constexpr COLORREF kCtlTextOn  = RGB(0xF5, 0xF3, 0xF3); // active label
+constexpr COLORREF kCtlTextOff = RGB(0x5A, 0x57, 0x58); // disabled label
+constexpr COLORREF kCtlTextDim = RGB(0x7A, 0x5C, 0x6B); // disabled selected label
+constexpr COLORREF kCtlSelDim  = RGB(0x3D, 0x1C, 0x2C); // disabled selected fill
+constexpr COLORREF kSwitchOff  = RGB(0x34, 0x33, 0x35); // switch track (off)
+constexpr COLORREF kSwitchKnob = RGB(0xF5, 0xF3, 0xF3); // square switch knob
+constexpr COLORREF kRadarWell  = RGB(0x19, 0x18, 0x1A); // radar surface
 
 enum HitId : int {
     H_NONE = 0,
+    H_EXPAND,
     H_PIN,
     H_CLOSE,
-    H_EXP_COMBAT,
-    H_EXP_WORLD,
     H_LOCK,
     H_PARRY,
     H_EXP,
@@ -114,8 +116,7 @@ struct App {
     SlimConfig cfg;
     LiveSnapshot snap;
     bool topmost = false;
-    bool expandCombat = false;
-    bool expandWorld = false;
+    bool expandSettings = false;
 
     std::vector<Hit> hits;
     RECT timeTrack{};
@@ -231,18 +232,6 @@ void CreateFonts() {
 }
 
 // ---------------------------------------------------------------- GDI helpers
-void FillCircle(HDC dc, int cx, int cy, int r, COLORREF fill, COLORREF border) {
-    HBRUSH br = CreateSolidBrush(fill);
-    HPEN pen = CreatePen(PS_SOLID, 1, border);
-    HGDIOBJ ob = SelectObject(dc, br);
-    HGDIOBJ op = SelectObject(dc, pen);
-    Ellipse(dc, cx - r, cy - r, cx + r + 1, cy + r + 1);
-    SelectObject(dc, ob);
-    SelectObject(dc, op);
-    DeleteObject(br);
-    DeleteObject(pen);
-}
-
 void DrawText1(HDC dc, const std::wstring& text, RECT rc, HFONT font, COLORREF color, UINT flags) {
     if (!font) return;
     HGDIOBJ of = SelectObject(dc, font);
@@ -349,14 +338,11 @@ void SendSlimMerits(const LiveSnapshot& s) {
 // ------------------------------------------------------------------ layout
 struct Layout {
     RECT title{};
+    RECT expand{};
     RECT pin{};
     RECT close{};
-    RECT radarHeader{};
     RECT radarList{};
-    RECT expCombat{};
-    RECT combatContent{};
-    RECT expWorld{};
-    RECT worldContent{};
+    RECT content{};
     RECT footer{};
     int totalH = 0;
 };
@@ -368,24 +354,20 @@ Layout ComputeLayout() {
     L.close = Sc(closeL, 4, closeR, 26);
     const int pinR = closeL - 4, pinL = pinR - 40;
     L.pin = Sc(pinL, 4, pinR, 26);
+    const int expR = pinL - 4, expL = expR - 24;
+    L.expand = Sc(expL, 4, expR, 26);
 
     int y = TITLE_H + 6;
-    L.radarHeader = Sc(PAD, y, WIN_W - PAD, y + 20); y += 20 + 4;
     const int listH = RADAR_ROWS * RADAR_ROW_H + 8;
-    L.radarList = Sc(PAD, y, WIN_W - PAD, y + listH); y += listH + 8;
-
-    L.expCombat = Sc(PAD, y, WIN_W - PAD, y + EXP_H); y += EXP_H;
-    if (g.expandCombat) {
-        L.combatContent = Sc(PAD, y, WIN_W - PAD, y + COMBAT_H);
-        y += COMBAT_H;
+    L.radarList = Sc(PAD, y, WIN_W - PAD, y + listH);
+    y += listH;
+    if (g.expandSettings) {
+        y += 8;
+        L.content = Sc(PAD, y, WIN_W - PAD, y + CONTENT_H);
+        y += CONTENT_H;
     }
-    L.expWorld = Sc(PAD, y, WIN_W - PAD, y + EXP_H); y += EXP_H;
-    if (g.expandWorld) {
-        L.worldContent = Sc(PAD, y, WIN_W - PAD, y + WORLD_H);
-        y += WORLD_H;
-    }
-    L.footer = Sc(PAD, y + 4, WIN_W - PAD, y + 4 + FOOTER_H);
-    y += 4 + FOOTER_H + 4;
+    L.footer = Sc(PAD, y + 8, WIN_W - PAD, y + 8 + FOOTER_H);
+    y += 8 + FOOTER_H + 4;
     L.totalH = y;
     return L;
 }
@@ -424,14 +406,14 @@ void PlaceWindowInitially() {
 
 // ------------------------------------------------------------- control art
 void DrawSwitch(HDC dc, const RECT& rc, bool on, bool enabled) {
-    COLORREF track = on ? (enabled ? kAccentGold : RGB(0x77, 0x66, 0x45))
-                        : (enabled ? kSwitchOff : RGB(0x2C, 0x28, 0x25));
-    DrawRoundRect(dc, rc, S(3), track, CLR_INVALID, 0);
-    const int side = (rc.bottom - rc.top) - S(4);
-    const int top = rc.top + S(2);
-    const int left = on ? rc.right - S(2) - side : rc.left + S(2);
-    const RECT knob{left, top, left + side, top + side};
-    DrawRoundRect(dc, knob, S(2), enabled ? kSwitchKnob : RGB(0x80, 0x77, 0x6B), CLR_INVALID, 0);
+    const COLORREF track = on ? (enabled ? kRose : kCtlSelDim)
+                              : (enabled ? kSwitchOff : RGB(0x27, 0x26, 0x28));
+    FillSolidRect(dc, rc, track);
+    const int inset = S(3);
+    const int side = (rc.bottom - rc.top) - inset * 2;
+    const int top = rc.top + inset;
+    const int left = on ? rc.right - inset - side : rc.left + inset;
+    FillSolidRect(dc, RECT{left, top, left + side, top + side}, enabled ? kSwitchKnob : RGB(0x80, 0x7C, 0x7D));
 }
 
 RECT SegCellRect(const RECT& box, int index, int cols, int count) {
@@ -450,17 +432,14 @@ RECT SegCellRect(const RECT& box, int index, int cols, int count) {
 
 void DrawSegmented(HDC dc, const RECT& box, const std::vector<std::wstring>& labels,
                    int selected, int hoverIdx, bool enabled, int cols) {
-    DrawRoundRect(dc, box, S(4), kCtlWell, CLR_INVALID, 0);
+    FillSolidRect(dc, box, kCtlWell);
     const int n = static_cast<int>(labels.size());
     for (int i = 0; i < n; ++i) {
         const RECT cell = SegCellRect(box, i, cols, n);
         const bool sel = (i == selected);
         const bool hov = enabled && !sel && hoverIdx == i;
-        if (sel) {
-            DrawRoundRect(dc, cell, S(2), enabled ? kCtlSel : kCtlSelDim, CLR_INVALID, 0);
-        } else if (hov) {
-            DrawRoundRect(dc, cell, S(2), kCtlHover, CLR_INVALID, 0);
-        }
+        if (sel) FillSolidRect(dc, cell, enabled ? kRose : kCtlSelDim);
+        else if (hov) FillSolidRect(dc, cell, kCtlHover);
         COLORREF tc = kCtlLabel;
         if (!enabled) tc = sel ? kCtlTextDim : kCtlTextOff;
         else if (sel || hov) tc = kCtlTextOn;
@@ -468,16 +447,16 @@ void DrawSegmented(HDC dc, const RECT& box, const std::vector<std::wstring>& lab
     }
 }
 
-void DrawChevron(HDC dc, int cx, int cy, bool down, COLORREF col) {
+void DrawChevron(HDC dc, int cx, int cy, bool up, COLORREF col) {
     POINT p[3];
-    if (down) {
+    if (up) {
+        p[0] = {cx - S(4), cy + S(2)};
+        p[1] = {cx + S(4), cy + S(2)};
+        p[2] = {cx, cy - S(3)};
+    } else {
         p[0] = {cx - S(4), cy - S(2)};
         p[1] = {cx + S(4), cy - S(2)};
         p[2] = {cx, cy + S(3)};
-    } else {
-        p[0] = {cx - S(2), cy - S(4)};
-        p[1] = {cx + S(3), cy};
-        p[2] = {cx - S(2), cy + S(4)};
     }
     HBRUSH br = CreateSolidBrush(col);
     HPEN pen = CreatePen(PS_SOLID, 1, col);
@@ -490,16 +469,7 @@ void DrawChevron(HDC dc, int cx, int cy, bool down, COLORREF col) {
     DeleteObject(pen);
 }
 
-void DrawExpander(HDC dc, const RECT& rc, const wchar_t* title, bool expanded, int hitId) {
-    const bool hov = IsHover(hitId, 0);
-    if (hov) DrawRoundRect(dc, rc, S(4), kCtlHover, CLR_INVALID, 0);
-    const int cy = (rc.top + rc.bottom) / 2;
-    DrawChevron(dc, rc.left + S(11), cy, expanded, hov ? kCtlTextOn : kCtlLabel);
-    RECT trc{rc.left + S(24), rc.top, rc.right - S(6), rc.bottom};
-    DrawText1(dc, title, trc, g.fSection, hov ? kCtlTextOn : kTextPrimary, DT_LEFT);
-}
-
-void DrawCombatContent(HDC dc, const RECT& c) {
+void DrawCombatBlock(HDC dc, const RECT& c) {
     const int left = c.left, right = c.right;
     int y = c.top + S(4);
     const bool personal = g.snap.inWorld && g.snap.writeAllowed;
@@ -554,7 +524,7 @@ void DrawCombatContent(HDC dc, const RECT& c) {
     }
 }
 
-void DrawWorldContent(HDC dc, const RECT& c) {
+void DrawWorldBlock(HDC dc, const RECT& c) {
     const int left = c.left, right = c.right;
     int y = c.top + S(4);
 
@@ -593,14 +563,15 @@ void DrawWorldContent(HDC dc, const RECT& c) {
         RECT trk{tx0, ty - S(2), tx1, ty + S(2)};
         g.timeTrack = trk;
         const float frac = std::clamp(g.cfg.hour / 24.0f, 0.0f, 0.999f);
-        DrawRoundRect(dc, trk, S(2), timeOk ? kSwitchOff : RGB(0x2A, 0x27, 0x24), CLR_INVALID, 0);
+        FillSolidRect(dc, trk, timeOk ? kSwitchOff : RGB(0x27, 0x26, 0x28));
         const int thumbX = tx0 + static_cast<int>((tx1 - tx0 - 1) * frac);
-        if (thumbX > tx0 + S(2)) {
+        if (thumbX > tx0 + S(1)) {
             RECT fill{tx0, trk.top, thumbX, trk.bottom};
-            DrawRoundRect(dc, fill, S(2), timeOk ? kAccentGold : RGB(0x6B, 0x5D, 0x43), CLR_INVALID, 0);
+            FillSolidRect(dc, fill, timeOk ? kRose : kCtlSelDim);
         }
-        FillCircle(dc, thumbX, ty, S(6), timeOk ? kSwitchKnob : RGB(0x7E, 0x76, 0x6B),
-                   timeOk ? kAccentGold : RGB(0x55, 0x4E, 0x45));
+        const int hs = S(5);
+        FillSolidRect(dc, RECT{thumbX - hs, ty - hs, thumbX + hs, ty + hs},
+                      timeOk ? kSwitchKnob : RGB(0x7E, 0x79, 0x7A));
 
         wchar_t hb[32]{};
         int hh = static_cast<int>(g.cfg.hour);
@@ -623,26 +594,25 @@ void DrawWorldContent(HDC dc, const RECT& c) {
         const bool hov = IsHover(H_RESTOCK, 0);
         COLORREF fill = kCtlWell, tc = kCtlTextOff;
         if (restockOk) {
-            fill = hov ? RGB(0x54, 0x50, 0x4A) : kCtlSel;
-            tc = kCtlTextOn;
+            fill = hov ? kCtlHover : kCtlSelDim;
+            tc = hov ? kCtlTextOn : kCtlLabel;
         }
-        DrawRoundRect(dc, btn, S(4), fill, CLR_INVALID, 0);
+        FillSolidRect(dc, btn, fill);
         DrawText1(dc, L"立即补货 · 芬利与全部商人", btn, g.fSmall, tc, DT_CENTER);
         AddHit(H_RESTOCK, btn, 0, restockOk);
     }
 }
 
-void DrawRadar(HDC dc, const Layout& L) {
-    RECT hdr = L.radarHeader;
-    DrawText1(dc, L"附近捷径", hdr, g.fSection, kTextPrimary, DT_LEFT);
-    if (g.snap.inWorld && g.snap.shortcuts) {
-        wchar_t info[64]{};
-        swprintf(info, 64, L"%zu 项", g.rows.size());
-        DrawText1(dc, info, hdr, g.fSmall, kCtlLabel, DT_RIGHT);
-    }
+void DrawSettings(HDC dc, const RECT& c) {
+    const RECT combat{c.left, c.top, c.right, c.top + S(COMBAT_H)};
+    const RECT world{c.left, c.top + S(COMBAT_H), c.right, c.bottom};
+    DrawCombatBlock(dc, combat);
+    DrawWorldBlock(dc, world);
+}
 
+void DrawRadar(HDC dc, const Layout& L) {
     RECT list = L.radarList;
-    DrawRoundRect(dc, list, S(4), kRadarWell, CLR_INVALID, 0);
+    FillSolidRect(dc, list, kRadarWell);
 
     RECT inner{list.left + S(8), list.top + S(4), list.right - S(10), list.bottom - S(4)};
     const int rowH = S(RADAR_ROW_H);
@@ -670,7 +640,7 @@ void DrawRadar(HDC dc, const Layout& L) {
             const RECT row{inner.left, ry, inner.right, ry + rowH};
             wchar_t db[32]{};
             swprintf(db, 32, L"%.1fm", static_cast<double>(r.dist));
-            DrawText1(dc, db, RECT{row.left, ry, row.left + S(44), ry + rowH}, g.fMono, kAccentGold, DT_LEFT);
+            DrawText1(dc, db, RECT{row.left, ry, row.left + S(44), ry + rowH}, g.fMono, kRoseSoft, DT_LEFT);
             DrawText1(dc, r.dir, RECT{row.left + S(46), ry, row.left + S(66), ry + rowH}, g.fSmall, kCtlLabel, DT_LEFT);
             DrawText1(dc, r.desc, RECT{row.left + S(68), ry, row.left + rowW - S(42), ry + rowH},
                       g.fBody, kTextPrimary, DT_LEFT | DT_END_ELLIPSIS);
@@ -687,14 +657,14 @@ void DrawRadar(HDC dc, const Layout& L) {
             const int thumbH = std::max(S(14), (trackBot - trackTop) * vis / total);
             const int maxScroll = total - vis;
             const int thumbY = trackTop + (trackBot - trackTop - thumbH) * g.radarScroll / std::max(1, maxScroll);
-            FillSolidRect(dc, RECT{trackX, thumbY, trackX + S(2), thumbY + thumbH}, kAccentGold);
+            FillSolidRect(dc, RECT{trackX, thumbY, trackX + S(2), thumbY + thumbH}, kRose);
         }
     }
 
     // Transient action feedback floats over the bottom of the radar surface.
     if (!g.snap.lastActionMessage.empty()) {
         RECT pill{list.left + S(8), list.bottom - S(26), list.right - S(8), list.bottom - S(6)};
-        DrawRoundRect(dc, pill, S(4), RGB(0x26, 0x22, 0x1E), CLR_INVALID, 0);
+        FillSolidRect(dc, pill, RGB(0x27, 0x25, 0x27));
         RECT trc{pill.left + S(8), pill.top, pill.right - S(8), pill.bottom};
         DrawText1(dc, g.snap.lastActionMessage, trc, g.fSmall,
                   g.snap.lastActionSuccess ? kAccentSage : kTextAlert, DT_CENTER | DT_END_ELLIPSIS);
@@ -711,25 +681,33 @@ void PaintAll(HDC dc, const RECT& cr) {
 
     // -------- Title bar (also the window drag strip)
     {
-        COLORREF dot = kCtlTextDim;
+        COLORREF dot = kCtlTextOff;
         if (g.snap.connected) {
             if (g.snap.inWorld) dot = g.snap.realmWriteAllowed ? kAccentSage : kAccentAmber;
             else dot = kAccentAmber;
         }
-        FillCircle(dc, L.title.left + S(16), S(15), S(3), dot, dot);
+        const int dx = S(16), dy = S(15), half = S(3);
+        FillSolidRect(dc, RECT{dx - half, dy - half, dx + half, dy + half}, dot);
 
-        RECT trc{S(25), 0, L.pin.left - S(4), S(TITLE_H)};
+        RECT trc{S(25), 0, L.expand.left - S(4), S(TITLE_H)};
         DrawText1(dc, L"NRFW 精简版", trc, g.fTitle, kTextPrimary, DT_LEFT);
 
+        const bool expHov = IsHover(H_EXPAND, 0);
+        if (expHov) FillSolidRect(dc, L.expand, kCtlHover);
+        const int ecx = (L.expand.left + L.expand.right) / 2;
+        const int ecy = (L.expand.top + L.expand.bottom) / 2;
+        DrawChevron(dc, ecx, ecy, g.expandSettings,
+                    g.expandSettings ? kRoseSoft : (expHov ? kCtlTextOn : kCtlLabel));
+        AddHit(H_EXPAND, L.expand, 0, true);
+
         const bool pinHov = IsHover(H_PIN, 0);
-        DrawRoundRect(dc, L.pin, S(4),
-                      g.topmost ? kAccentGoldDim : (pinHov ? kCtlHover : CLR_INVALID), CLR_INVALID, 0);
+        FillSolidRect(dc, L.pin, g.topmost ? kRoseDim : (pinHov ? kCtlHover : kBgWindow));
         DrawText1(dc, g.topmost ? L"已置顶" : L"置顶", L.pin, g.fSmall,
-                  g.topmost ? kAccentGold : (pinHov ? kCtlTextOn : kCtlLabel), DT_CENTER);
+                  g.topmost ? kRoseSoft : (pinHov ? kCtlTextOn : kCtlLabel), DT_CENTER);
         AddHit(H_PIN, L.pin, 0, true);
 
         const bool closeHov = IsHover(H_CLOSE, 0);
-        if (closeHov) DrawRoundRect(dc, L.close, S(4), RGB(0x5A, 0x2E, 0x2B), CLR_INVALID, 0);
+        if (closeHov) FillSolidRect(dc, L.close, RGB(0x4A, 0x1A, 0x2C));
         DrawText1(dc, L"×", L.close, g.fTitle, closeHov ? kTextPrimary : kCtlLabel, DT_CENTER);
         AddHit(H_CLOSE, L.close, 0, true);
 
@@ -739,14 +717,8 @@ void PaintAll(HDC dc, const RECT& cr) {
     // -------- Radar (the only content visible at rest)
     DrawRadar(dc, L);
 
-    // -------- Collapsible drawers
-    DrawExpander(dc, L.expCombat, L"锁血 · 倍率", g.expandCombat, H_EXP_COMBAT);
-    AddHit(H_EXP_COMBAT, L.expCombat, 0, true);
-    if (g.expandCombat) DrawCombatContent(dc, L.combatContent);
-
-    DrawExpander(dc, L.expWorld, L"天气 · 时间 · 补货", g.expandWorld, H_EXP_WORLD);
-    AddHit(H_EXP_WORLD, L.expWorld, 0, true);
-    if (g.expandWorld) DrawWorldContent(dc, L.worldContent);
+    // -------- Single settings drawer
+    if (g.expandSettings) DrawSettings(dc, L.content);
 
     // -------- Footer (attribution stays visible at all times)
     {
@@ -756,8 +728,8 @@ void PaintAll(HDC dc, const RECT& cr) {
         DrawText1(dc, L"v0.4.6", vr, g.fTiny, kCtlTextDim, DT_RIGHT);
     }
 
-    // Thin outline keeps the frameless popup readable over bright game scenes.
-    HBRUSH frame = CreateSolidBrush(RGB(0x2A, 0x26, 0x22));
+    // Square 1px outline keeps the frameless popup readable over game scenes.
+    HBRUSH frame = CreateSolidBrush(RGB(0x2A, 0x28, 0x2A));
     FrameRect(dc, &cr, frame);
     DeleteObject(frame);
 }
@@ -778,8 +750,8 @@ void ApplySliderFromCursor(int cx) {
     }
 }
 
-void ToggleDrawer(bool& flag) {
-    flag = !flag;
+void ToggleSettings() {
+    g.expandSettings = !g.expandSettings;
     g.hoverId = H_NONE;
     g.hoverArg = 0;
     g.hits.clear();
@@ -790,18 +762,15 @@ void ToggleDrawer(bool& flag) {
 void Activate(int id, int arg) {
     if (!g.engine) return;
     const auto snap = g.engine->GetSnapshot();
-    if (id == H_PIN) {
+    if (id == H_EXPAND) {
+        ToggleSettings();
+        return;
+    } else if (id == H_PIN) {
         g.topmost = !g.topmost;
         SetWindowPos(g.hwnd, g.topmost ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     } else if (id == H_CLOSE) {
         PostMessageW(g.hwnd, WM_CLOSE, 0, 0);
-        return;
-    } else if (id == H_EXP_COMBAT) {
-        ToggleDrawer(g.expandCombat);
-        return;
-    } else if (id == H_EXP_WORLD) {
-        ToggleDrawer(g.expandWorld);
         return;
     } else if (id == H_LOCK) {
         g.cfg.lockHp = !g.cfg.lockHp;
@@ -861,18 +830,6 @@ void RefreshHover(int x, int y) {
     }
 }
 
-void ApplyWindowChrome(HWND hwnd) {
-    using SetAttrFn = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
-    static HMODULE dwm = LoadLibraryExW(L"dwmapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    static SetAttrFn setAttr = dwm
-        ? reinterpret_cast<SetAttrFn>(GetProcAddress(dwm, "DwmSetWindowAttribute")) : nullptr;
-    if (!setAttr) return;
-    const DWORD round = 2; // DWMWCP_ROUND (Windows 11; ignored elsewhere)
-    setAttr(hwnd, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, &round, sizeof(round));
-    const COLORREF border = RGB(0x2A, 0x26, 0x22);
-    setAttr(hwnd, 34 /* DWMWA_BORDER_COLOR */, &border, sizeof(border));
-}
-
 // ------------------------------------------------------------------ wndproc
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
@@ -881,7 +838,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g.dpi = GetDpiForWindow(hwnd);
         if (g.dpi == 0) g.dpi = 96;
         CreateFonts();
-        ApplyWindowChrome(hwnd);
         PlaceWindowInitially();
         SetTimer(hwnd, 1, 100, nullptr);
         return 0;
