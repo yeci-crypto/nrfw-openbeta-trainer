@@ -1,0 +1,798 @@
+// ============================================================================
+// Copyright (c) 2026 MoonKnight (Venompool888 / venompool). All Rights Reserved.
+// NON-COMMERCIAL ATTRIBUTION LICENSE - 100% FREE / NOT FOR SALE.
+// Official channels: https://github.com/Venompool888/nrfw-openbeta-trainer
+//                    https://pan.quark.cn/s/f2975fac53da
+// Free non-commercial sharing & derivative works are permitted ONLY if 100%
+// free with full MoonKnight / Venompool888 attribution preserved. Commercial
+// use, monetization, resale, paid bundling, or removing author attribution
+// (manually or via automated/AI tools) is strictly prohibited.
+// See LICENSE and NOTICE in the repository root.
+// ============================================================================
+#include "slim_autoupdate.hpp"
+
+#include <windows.h>
+#include <bcrypt.h>
+#include <winhttp.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <cwctype>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace nrfw::slim {
+namespace {
+
+constexpr const wchar_t* kApiUrl =
+    L"https://api.github.com/repos/yeci-crypto/nrfw-openbeta-trainer/releases?per_page=15";
+constexpr const wchar_t* kUserAgent = L"NRFW-Slim-Updater/1.0";
+constexpr const wchar_t* kSlimAssetPrefix = L"NRFW_Slim_Trainer_v";
+constexpr std::string_view kSlimTagPrefix = "slim-v";
+constexpr size_t kMaxApiBytes = 1024u * 1024u;
+constexpr size_t kMaxAssetBytes = 64u * 1024u * 1024u;
+constexpr DWORD kCheckIntervalMs = 30u * 60u * 1000u;
+constexpr DWORD kStatusClearMs = 15000u;
+constexpr DWORD kHttpConnectTimeoutMs = 8000u;
+constexpr DWORD kHttpSendTimeoutMs = 10000u;
+constexpr DWORD kHttpReceiveTimeoutMs = 30000u;
+
+std::mutex g_statusMutex;
+AutoUpdateStatus g_status;
+std::atomic<bool> g_busy{false};
+std::atomic<bool> g_initialized{false};
+std::atomic<ULONGLONG> g_lastCheckMs{0};
+HWND g_ownerHwnd = nullptr;
+
+void SetStatus(AutoUpdatePhase phase, std::wstring message, bool isError = false) {
+    std::lock_guard<std::mutex> lock(g_statusMutex);
+    g_status.phase = phase;
+    g_status.message = std::move(message);
+    g_status.isError = isError;
+}
+
+void ClearStatusIfStale() {
+    const ULONGLONG now = GetTickCount64();
+    std::lock_guard<std::mutex> lock(g_statusMutex);
+    if (g_status.phase == AutoUpdatePhase::Failed && now - g_lastCheckMs.load() >= kStatusClearMs) {
+        g_status = AutoUpdateStatus{};
+    }
+}
+
+// --------------------------------------------------------------- small utils
+std::wstring ToLowerWide(std::wstring s) {
+    for (wchar_t& c : s) c = static_cast<wchar_t>(towlower(c));
+    return s;
+}
+
+std::string ToLowerAscii(std::string s) {
+    for (char& c : s) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return s;
+}
+
+bool StartsWithIgnoreCase(std::wstring_view text, std::wstring_view prefix) {
+    if (text.size() < prefix.size()) return false;
+    for (size_t i = 0; i < prefix.size(); ++i) {
+        if (towlower(text[i]) != towlower(prefix[i])) return false;
+    }
+    return true;
+}
+
+std::wstring DirectoryOf(const std::wstring& path) {
+    const size_t slash = path.find_last_of(L"\\/");
+    return slash == std::wstring::npos ? std::wstring{} : path.substr(0, slash);
+}
+
+std::wstring JoinPath(const std::wstring& dir, const std::wstring& leaf) {
+    if (dir.empty()) return leaf;
+    const wchar_t last = dir.back();
+    return (last == L'\\' || last == L'/') ? dir + leaf : dir + L"\\" + leaf;
+}
+
+std::wstring GetTempDir() {
+    wchar_t buf[MAX_PATH + 1]{};
+    const DWORD n = GetTempPathW(MAX_PATH, buf);
+    return n > 0 && n <= MAX_PATH ? std::wstring(buf, n) : std::wstring{};
+}
+
+std::wstring GetOwnExePath() {
+    wchar_t buf[MAX_PATH * 2]{};
+    const DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH * 2);
+    return n > 0 && n < MAX_PATH * 2 ? std::wstring(buf, n) : std::wstring{};
+}
+
+bool IsHex(char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+// ------------------------------------------------------------ SHA-256 (BCrypt)
+bool ComputeFileSha256(const std::wstring& path, std::string& outHexLower) {
+    outHexLower.clear();
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
+                              nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    bool ok = BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) >= 0;
+    DWORD objLen = 0, hashLen = 0, cb = 0;
+    if (ok) {
+        ok = BCryptGetProperty(alg, BCRYPT_OBJECT_LENGTH, reinterpret_cast<PUCHAR>(&objLen),
+                               sizeof(objLen), &cb, 0) >= 0 && objLen > 0;
+    }
+    if (ok) {
+        cb = 0;
+        ok = BCryptGetProperty(alg, BCRYPT_HASH_LENGTH, reinterpret_cast<PUCHAR>(&hashLen),
+                               sizeof(hashLen), &cb, 0) >= 0 && hashLen == 32;
+    }
+    BCRYPT_HASH_HANDLE hash = nullptr;
+    std::vector<UCHAR> obj;
+    if (ok) {
+        obj.resize(objLen);
+        ok = BCryptCreateHash(alg, &hash, obj.data(), objLen, nullptr, 0, 0) >= 0;
+    }
+    if (ok) {
+        std::vector<UCHAR> chunk(65536);
+        for (;;) {
+            DWORD readNow = 0;
+            if (!ReadFile(file, chunk.data(), static_cast<DWORD>(chunk.size()), &readNow, nullptr)) {
+                ok = false;
+                break;
+            }
+            if (readNow == 0) break;
+            if (BCryptHashData(hash, chunk.data(), readNow, 0) < 0) {
+                ok = false;
+                break;
+            }
+        }
+    }
+    if (ok) {
+        UCHAR digest[32]{};
+        ok = BCryptFinishHash(hash, digest, sizeof(digest), 0) >= 0;
+        if (ok) {
+            static constexpr char kHex[] = "0123456789abcdef";
+            outHexLower.reserve(64);
+            for (UCHAR b : digest) {
+                outHexLower.push_back(kHex[(b >> 4) & 0x0Fu]);
+                outHexLower.push_back(kHex[b & 0x0Fu]);
+            }
+        }
+    }
+    if (hash) BCryptDestroyHash(hash);
+    if (alg) BCryptCloseAlgorithmProvider(alg, 0);
+    CloseHandle(file);
+    return ok;
+}
+
+// ------------------------------------------------------------ minimal JSON
+struct Json {
+    std::string_view s;
+    size_t i = 0;
+
+    void SkipWs() {
+        while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) ++i;
+    }
+
+    bool ParseString(std::string& out) {
+        out.clear();
+        if (i >= s.size() || s[i] != '"') return false;
+        ++i;
+        while (i < s.size()) {
+            const unsigned char c = static_cast<unsigned char>(s[i++]);
+            if (c == '"') return true;
+            if (c == '\\') {
+                if (i >= s.size()) return false;
+                const char esc = s[i++];
+                switch (esc) {
+                    case '"': out.push_back('"'); break;
+                    case '\\': out.push_back('\\'); break;
+                    case '/': out.push_back('/'); break;
+                    case 'b': out.push_back('\b'); break;
+                    case 'f': out.push_back('\f'); break;
+                    case 'n': out.push_back('\n'); break;
+                    case 'r': out.push_back('\r'); break;
+                    case 't': out.push_back('\t'); break;
+                    case 'u': {
+                        if (i + 4 > s.size()) return false;
+                        unsigned code = 0;
+                        for (int k = 0; k < 4; ++k) {
+                            const char h = s[i++];
+                            code <<= 4;
+                            if (h >= '0' && h <= '9') code |= static_cast<unsigned>(h - '0');
+                            else if (h >= 'a' && h <= 'f') code |= static_cast<unsigned>(h - 'a' + 10);
+                            else if (h >= 'A' && h <= 'F') code |= static_cast<unsigned>(h - 'A' + 10);
+                            else return false;
+                        }
+                        if (code < 0x80) {
+                            out.push_back(static_cast<char>(code));
+                        } else if (code < 0x800) {
+                            out.push_back(static_cast<char>(0xC0 | (code >> 6)));
+                            out.push_back(static_cast<char>(0x80 | (code & 0x3F)));
+                        } else {
+                            out.push_back(static_cast<char>(0xE0 | (code >> 12)));
+                            out.push_back(static_cast<char>(0x80 | ((code >> 6) & 0x3F)));
+                            out.push_back(static_cast<char>(0x80 | (code & 0x3F)));
+                        }
+                        break;
+                    }
+                    default: return false;
+                }
+            } else {
+                out.push_back(static_cast<char>(c));
+            }
+        }
+        return false;
+    }
+
+    // Skips one complete JSON value; returns false on malformed input or depth > 64.
+    bool SkipValue(int depth = 0) {
+        if (depth > 64) return false;
+        SkipWs();
+        const size_t start = i;
+        if (i >= s.size()) return false;
+        const char c = s[i];
+        if (c == '"') {
+            std::string tmp;
+            return ParseString(tmp);
+        }
+        if (c == '{') {
+            ++i;
+            for (;;) {
+                SkipWs();
+                if (i >= s.size()) return false;
+                if (s[i] == '}') { ++i; return true; }
+                if (s[i] != '"') return false;
+                std::string key;
+                if (!ParseString(key)) return false;
+                SkipWs();
+                if (i >= s.size() || s[i] != ':') return false;
+                ++i;
+                if (!SkipValue(depth + 1)) return false;
+                SkipWs();
+                if (i >= s.size()) return false;
+                if (s[i] == ',') { ++i; continue; }
+                return s[i] == '}' ? (++i, true) : false;
+            }
+        }
+        if (c == '[') {
+            ++i;
+            for (;;) {
+                SkipWs();
+                if (i >= s.size()) return false;
+                if (s[i] == ']') { ++i; return true; }
+                if (!SkipValue(depth + 1)) return false;
+                SkipWs();
+                if (i >= s.size()) return false;
+                if (s[i] == ',') { ++i; continue; }
+                return s[i] == ']' ? (++i, true) : false;
+            }
+        }
+        while (i < s.size() && s[i] != ',' && s[i] != ']' && s[i] != '}' &&
+               s[i] != ' ' && s[i] != '\t' && s[i] != '\r' && s[i] != '\n') {
+            ++i;
+        }
+        return i > start;
+    }
+
+    // Finds a top-level member inside an object value starting at s[pos] == '{'.
+    bool FindMember(size_t pos, std::string_view key, size_t& valuePos) {
+        valuePos = std::string::npos;
+        if (pos >= s.size() || s[pos] != '{') return false;
+        size_t k = pos + 1;
+        for (;;) {
+            Json sub{s, k};
+            sub.SkipWs();
+            if (sub.i >= s.size()) return false;
+            if (s[sub.i] == '}') return false;
+            if (s[sub.i] != '"') return false;
+            std::string name;
+            if (!sub.ParseString(name)) return false;
+            sub.SkipWs();
+            if (sub.i >= s.size() || s[sub.i] != ':') return false;
+            ++sub.i;
+            sub.SkipWs();
+            const size_t vp = sub.i;
+            Json val{s, vp};
+            if (!val.SkipValue()) return false;
+            if (name == key) {
+                valuePos = vp;
+                return true;
+            }
+            k = val.i;
+            sub.i = k;
+            sub.SkipWs();
+            if (sub.i >= s.size()) return false;
+            if (s[sub.i] == ',') { k = sub.i + 1; continue; }
+            return false;
+        }
+    }
+
+    bool GetStringMember(size_t objPos, std::string_view key, std::string& out) {
+        size_t vp = std::string::npos;
+        if (!FindMember(objPos, key, vp) || vp >= s.size() || s[vp] != '"') return false;
+        Json sub{s, vp};
+        return sub.ParseString(out);
+    }
+
+    bool GetBoolMember(size_t objPos, std::string_view key, bool& out) {
+        size_t vp = std::string::npos;
+        if (!FindMember(objPos, key, vp)) return false;
+        const std::string_view tok = s.substr(vp, std::min<size_t>(s.size() - vp, 5));
+        if (tok.substr(0, 4) == "true") { out = true; return true; }
+        if (tok.substr(0, 5) == "false") { out = false; return true; }
+        return false;
+    }
+
+    bool GetUIntMember(size_t objPos, std::string_view key, uint64_t& out) {
+        size_t vp = std::string::npos;
+        if (!FindMember(objPos, key, vp)) return false;
+        size_t k = vp;
+        uint64_t val = 0;
+        while (k < s.size() && s[k] >= '0' && s[k] <= '9') {
+            val = val * 10u + static_cast<uint64_t>(s[k] - '0');
+            ++k;
+        }
+        if (k == vp) return false;
+        out = val;
+        return true;
+    }
+};
+
+std::string ExtractSha256FromBody(std::string_view body) {
+    const std::string needle = "sha-256";
+    const std::string lower = ToLowerAscii(std::string(body));
+    size_t from = 0;
+    while (from < lower.size()) {
+        const size_t pos = lower.find(needle, from);
+        if (pos == std::string::npos) break;
+        const size_t end = std::min(lower.size(), pos + 120);
+        const size_t begin = pos + needle.size();
+        for (size_t h = begin; h + 64 <= end; ++h) {
+            if (h > begin && IsHex(lower[h - 1])) continue;
+            bool allHex = true;
+            for (size_t j = 0; j < 64; ++j) {
+                if (!IsHex(lower[h + j])) { allHex = false; break; }
+            }
+            if (allHex) return lower.substr(h, 64);
+        }
+        from = pos + needle.size();
+    }
+    return {};
+}
+
+bool ParseSlimTag(std::string_view tag, int ver[3]) {
+    if (tag.size() < kSlimTagPrefix.size()) return false;
+    for (size_t i = 0; i < kSlimTagPrefix.size(); ++i) {
+        if (tolower(static_cast<unsigned char>(tag[i])) != kSlimTagPrefix[i]) return false;
+    }
+    std::string_view rest = tag.substr(kSlimTagPrefix.size());
+    size_t pos = 0;
+    for (int k = 0; k < 3; ++k) {
+        if (pos >= rest.size() || !std::isdigit(static_cast<unsigned char>(rest[pos]))) return false;
+        int n = 0;
+        while (pos < rest.size() && std::isdigit(static_cast<unsigned char>(rest[pos]))) {
+            n = n * 10 + (rest[pos] - '0');
+            ++pos;
+            if (n > 100000) return false;
+        }
+        ver[k] = n;
+        if (k < 2) {
+            if (pos >= rest.size() || rest[pos] != '.') return false;
+            ++pos;
+        }
+    }
+    return pos == rest.size();
+}
+
+bool IsHigherVersion(const int a[3], const int b[3]) {
+    for (int i = 0; i < 3; ++i) {
+        if (a[i] != b[i]) return a[i] > b[i];
+    }
+    return false;
+}
+
+struct ReleaseInfo {
+    int version[3] = {0, 0, 0};
+    std::string sha256;
+    std::wstring downloadUrl;
+    uint64_t sizeBytes = 0;
+};
+
+bool HasAllowedDownloadHost(const std::wstring& url) {
+    constexpr const wchar_t* kAllowed[] = {
+        L"github.com", L"objects.githubusercontent.com",
+        L"github-releases.githubusercontent.com", L"release-assets.githubusercontent.com",
+        L"media.githubusercontent.com",
+    };
+    if (!StartsWithIgnoreCase(url, L"https://")) return false;
+    const size_t hostStart = 8;
+    const size_t slash = url.find_first_of(L"/?", hostStart);
+    std::wstring host = ToLowerWide(slash == std::wstring::npos
+                                        ? url.substr(hostStart)
+                                        : url.substr(hostStart, slash - hostStart));
+    if (host.size() > 5 && host.substr(host.size() - 5) == L":443") {
+        host.resize(host.size() - 5);
+    }
+    if (host.find(L':') != std::wstring::npos) return false;
+    for (const wchar_t* allowed : kAllowed) {
+        if (host == allowed) return true;
+    }
+    return false;
+}
+
+std::wstring ToWideUtf8(std::string_view utf8) {
+    if (utf8.empty()) return {};
+    const int n = MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring out(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), &out[0], n);
+    return out;
+}
+
+bool ParseReleases(const std::string& json, ReleaseInfo& best) {
+    Json j{json, 0};
+    j.SkipWs();
+    if (j.i >= j.s.size() || j.s[j.i] != '[') return false;
+    ++j.i;
+    bool found = false;
+    for (;;) {
+        j.SkipWs();
+        if (j.i >= j.s.size()) break;
+        if (j.s[j.i] == ']') break;
+        const size_t objStart = j.i;
+        if (j.s[j.i] != '{' || !j.SkipValue()) break;
+        j.SkipWs();
+        if (j.i < j.s.size() && j.s[j.i] == ',') ++j.i;
+
+        bool skip = false, flag = false;
+        if (j.GetBoolMember(objStart, "draft", flag) && flag) skip = true;
+        if (j.GetBoolMember(objStart, "prerelease", flag) && flag) skip = true;
+        if (skip) continue;
+
+        std::string tag;
+        if (!j.GetStringMember(objStart, "tag_name", tag)) continue;
+        int ver[3]{};
+        if (!ParseSlimTag(tag, ver)) continue;
+        if (found && !IsHigherVersion(ver, best.version)) continue;
+
+        std::string body;
+        j.GetStringMember(objStart, "body", body);
+        const std::string sha = ExtractSha256FromBody(body);
+
+        size_t assetsPos = std::string::npos;
+        if (!j.FindMember(objStart, "assets", assetsPos)) continue;
+        if (assetsPos >= j.s.size() || j.s[assetsPos] != '[') continue;
+
+        std::wstring url;
+        uint64_t sizeBytes = 0;
+        Json arr{j.s, assetsPos};
+        ++arr.i;
+        for (;;) {
+            arr.SkipWs();
+            if (arr.i >= arr.s.size() || arr.s[arr.i] == ']') break;
+            const size_t aStart = arr.i;
+            if (arr.s[arr.i] != '{' || !arr.SkipValue()) break;
+            arr.SkipWs();
+            if (arr.i < arr.s.size() && arr.s[arr.i] == ',') ++arr.i;
+
+            std::string name;
+            if (!arr.GetStringMember(aStart, "name", name)) continue;
+            std::wstring wname = ToWideUtf8(name);
+            if (!StartsWithIgnoreCase(wname, kSlimAssetPrefix) ||
+                wname.size() < 5 || ToLowerWide(wname.substr(wname.size() - 4)) != L".exe") {
+                continue;
+            }
+            std::string rawUrl;
+            if (!arr.GetStringMember(aStart, "browser_download_url", rawUrl)) continue;
+            std::wstring wurl = ToWideUtf8(rawUrl);
+            if (!HasAllowedDownloadHost(wurl)) continue;
+            arr.GetUIntMember(aStart, "size", sizeBytes);
+            url = std::move(wurl);
+            break;
+        }
+        if (url.empty()) continue;
+        best.version[0] = ver[0];
+        best.version[1] = ver[1];
+        best.version[2] = ver[2];
+        best.sha256 = sha;
+        best.downloadUrl = std::move(url);
+        best.sizeBytes = sizeBytes;
+        found = true;
+    }
+    return found;
+}
+
+// --------------------------------------------------------------- WinHTTP GET
+struct UrlParts {
+    std::wstring host;
+    std::wstring path;
+};
+
+bool ParseHttpsUrl(const std::wstring& url, UrlParts& out) {
+    if (!StartsWithIgnoreCase(url, L"https://")) return false;
+    size_t start = 8;
+    size_t slash = url.find_first_of(L"/?", start);
+    std::wstring host = slash == std::wstring::npos ? url.substr(start) : url.substr(start, slash - start);
+    if (host.empty()) return false;
+    if (host.size() > 5 && ToLowerWide(host.substr(host.size() - 5)) == L":443") {
+        host.resize(host.size() - 5);
+    }
+    if (host.find(L':') != std::wstring::npos) return false;
+    out.host = host;
+    out.path = slash == std::wstring::npos ? L"/" : url.substr(slash);
+    if (out.path.empty() || out.path[0] != L'/') out.path = L"/" + out.path;
+    return true;
+}
+
+bool HttpGet(const std::wstring& url, const wchar_t* headers, size_t maxBytes,
+             std::string* outText, HANDLE outFile) {
+    UrlParts parts{};
+    if (!ParseHttpsUrl(url, parts)) return false;
+
+    HINTERNET session = WinHttpOpen(kUserAgent, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                                    WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!session) return false;
+    DWORD connectTo = kHttpConnectTimeoutMs, sendTo = kHttpSendTimeoutMs, recvTo = kHttpReceiveTimeoutMs;
+    WinHttpSetOption(session, WINHTTP_OPTION_CONNECT_TIMEOUT, &connectTo, sizeof(connectTo));
+    WinHttpSetOption(session, WINHTTP_OPTION_SEND_TIMEOUT, &sendTo, sizeof(sendTo));
+    WinHttpSetOption(session, WINHTTP_OPTION_RECEIVE_TIMEOUT, &recvTo, sizeof(recvTo));
+
+    HINTERNET conn = WinHttpConnect(session, parts.host.c_str(), INTERNET_DEFAULT_HTTPS_PORT, 0);
+    if (!conn) { WinHttpCloseHandle(session); return false; }
+    HINTERNET req = WinHttpOpenRequest(conn, L"GET", parts.path.c_str(), nullptr,
+                                       WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                       WINHTTP_FLAG_SECURE);
+    if (!req) { WinHttpCloseHandle(conn); WinHttpCloseHandle(session); return false; }
+    DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
+    WinHttpSetOption(req, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
+
+    bool ok = false;
+    if (WinHttpSendRequest(req, headers, static_cast<DWORD>(-1L), WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+        WinHttpReceiveResponse(req, nullptr)) {
+        DWORD status = 0, statusSize = sizeof(status);
+        if (WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSize,
+                                WINHTTP_NO_HEADER_INDEX) && status == 200) {
+            ok = true;
+            size_t total = 0;
+            std::vector<char> buf(32768);
+            for (;;) {
+                DWORD avail = 0;
+                if (!WinHttpQueryDataAvailable(req, &avail)) { ok = false; break; }
+                if (avail == 0) break;
+                const DWORD chunk = std::min<DWORD>(avail, static_cast<DWORD>(buf.size()));
+                DWORD readNow = 0;
+                if (!WinHttpReadData(req, buf.data(), chunk, &readNow) || readNow == 0) {
+                    ok = false;
+                    break;
+                }
+                if (total + readNow > maxBytes) { ok = false; break; }
+                total += readNow;
+                if (outFile != INVALID_HANDLE_VALUE && outFile != nullptr) {
+                    DWORD written = 0;
+                    if (!WriteFile(outFile, buf.data(), readNow, &written, nullptr) || written != readNow) {
+                        ok = false;
+                        break;
+                    }
+                } else if (outText) {
+                    outText->append(buf.data(), readNow);
+                }
+            }
+        }
+    }
+    WinHttpCloseHandle(req);
+    WinHttpCloseHandle(conn);
+    WinHttpCloseHandle(session);
+    return ok;
+}
+
+// ------------------------------------------------------- self replace + restart
+std::string WideToAnsi(const std::wstring& s) {
+    const int n = WideCharToMultiByte(CP_ACP, 0, s.c_str(), -1, nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return {};
+    std::string out(static_cast<size_t>(n - 1), '\0');
+    WideCharToMultiByte(CP_ACP, 0, s.c_str(), -1, &out[0], n, nullptr, nullptr);
+    return out;
+}
+
+bool LaunchReplacementHelper(const std::wstring& exePath, const std::wstring& downloadedPath,
+                             DWORD ownerPid) {
+    const std::wstring cmdPath = JoinPath(GetTempDir(),
+        L"NRFW_Slim_Update_" + std::to_wstring(ownerPid) + L".cmd");
+
+    std::string text = "@echo off\r\nsetlocal\r\n:wait\r\n";
+    text += "tasklist /FI \"PID eq " + std::to_string(ownerPid) + "\" /NH | findstr /I /C:\"" +
+            std::to_string(ownerPid) + "\" >nul 2>&1\r\n";
+    text += "if not errorlevel 1 (\r\n  ping -n 2 127.0.0.1 >nul 2>&1\r\n  goto wait\r\n)\r\n";
+    text += "move /Y \"" + WideToAnsi(downloadedPath) + "\" \"" + WideToAnsi(exePath) +
+            "\" >nul 2>&1\r\n";
+    text += "if errorlevel 1 goto done\r\n";
+    text += "start \"\" \"" + WideToAnsi(exePath) + "\"\r\n";
+    text += ":done\r\ndel \"%~f0\" >nul 2>&1\r\n";
+
+    HANDLE file = CreateFileW(cmdPath.c_str(), GENERIC_WRITE, 0, nullptr,
+                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    const bool wrote = WriteFile(file, text.data(), static_cast<DWORD>(text.size()), &written, nullptr) &&
+                       written == text.size();
+    CloseHandle(file);
+    if (!wrote) return false;
+
+    const std::wstring cmdLine = L"cmd.exe /c \"" + cmdPath + L"\"";
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi{};
+    BOOL created = CreateProcessW(nullptr, const_cast<LPWSTR>(cmdLine.c_str()), nullptr, nullptr,
+                                  FALSE, CREATE_NO_WINDOW | DETACHED_PROCESS, nullptr, nullptr,
+                                  &si, &pi);
+    if (!created) {
+        DeleteFileW(cmdPath.c_str());
+        return false;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
+
+bool HasPeHeader(const std::wstring& path) {
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    char magic[2]{};
+    DWORD readNow = 0;
+    const bool ok = ReadFile(file, magic, 2, &readNow, nullptr) && readNow == 2 &&
+                    magic[0] == 'M' && magic[1] == 'Z';
+    CloseHandle(file);
+    return ok;
+}
+
+void CleanupStaleTempFiles(const std::wstring& exeDir) {
+    const std::wstring pattern = JoinPath(exeDir, L"~slim_update_*.tmp");
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW(pattern.c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+            DeleteFileW(JoinPath(exeDir, fd.cFileName).c_str());
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+}
+
+void RunUpdateCheck() {
+    const std::wstring exePath = GetOwnExePath();
+    if (exePath.empty()) return;
+    const std::wstring exeDir = DirectoryOf(exePath);
+    CleanupStaleTempFiles(exeDir);
+
+    SetStatus(AutoUpdatePhase::Checking, L"检查更新中…");
+    std::string apiJson;
+    if (!HttpGet(kApiUrl,
+                 L"User-Agent: NRFW-Slim-Updater/1.0\r\nAccept: application/vnd.github+json\r\nCache-Control: no-cache\r\n",
+                 kMaxApiBytes, &apiJson, nullptr)) {
+        SetStatus(AutoUpdatePhase::Failed, L"更新检查失败", true);
+        return;
+    }
+
+    ReleaseInfo rel{};
+    if (!ParseReleases(apiJson, rel) || rel.sha256.size() != 64 || rel.downloadUrl.empty() ||
+        !HasAllowedDownloadHost(rel.downloadUrl)) {
+        SetStatus(AutoUpdatePhase::Failed, L"更新信息无效", true);
+        return;
+    }
+
+    std::string localSha;
+    if (!ComputeFileSha256(exePath, localSha)) {
+        SetStatus(AutoUpdatePhase::Failed, L"校验当前程序失败", true);
+        return;
+    }
+    if (localSha == rel.sha256) {
+        SetStatus(AutoUpdatePhase::Idle, {});
+        return;
+    }
+
+    SetStatus(AutoUpdatePhase::Downloading, L"发现新版，正在更新…");
+    const DWORD pid = GetCurrentProcessId();
+    std::wstring newPath = JoinPath(exeDir, L"~slim_update_" + std::to_wstring(pid) + L".tmp");
+    HANDLE file = CreateFileW(newPath.c_str(), GENERIC_WRITE, 0, nullptr,
+                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        newPath = JoinPath(GetTempDir(), L"~slim_update_" + std::to_wstring(pid) + L".tmp");
+        file = CreateFileW(newPath.c_str(), GENERIC_WRITE, 0, nullptr,
+                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    }
+    if (file == INVALID_HANDLE_VALUE) {
+        SetStatus(AutoUpdatePhase::Failed, L"无法写入更新文件", true);
+        return;
+    }
+    const bool downloaded = HttpGet(rel.downloadUrl,
+                                    L"User-Agent: NRFW-Slim-Updater/1.0\r\nCache-Control: no-cache\r\n",
+                                    kMaxAssetBytes, nullptr, file);
+    CloseHandle(file);
+    if (!downloaded) {
+        DeleteFileW(newPath.c_str());
+        SetStatus(AutoUpdatePhase::Failed, L"下载更新失败", true);
+        return;
+    }
+    HANDLE check = CreateFileW(newPath.c_str(), 0, FILE_SHARE_READ, nullptr,
+                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    LARGE_INTEGER fileSize{};
+    const bool sizeOk = check != INVALID_HANDLE_VALUE && GetFileSizeEx(check, &fileSize);
+    if (check != INVALID_HANDLE_VALUE) CloseHandle(check);
+    if (!sizeOk || (rel.sizeBytes > 0 && static_cast<uint64_t>(fileSize.QuadPart) != rel.sizeBytes) ||
+        fileSize.QuadPart < 1024 || !HasPeHeader(newPath)) {
+        DeleteFileW(newPath.c_str());
+        SetStatus(AutoUpdatePhase::Failed, L"更新文件校验失败", true);
+        return;
+    }
+    std::string newSha;
+    if (!ComputeFileSha256(newPath, newSha) || newSha != rel.sha256) {
+        DeleteFileW(newPath.c_str());
+        SetStatus(AutoUpdatePhase::Failed, L"更新文件哈希不匹配", true);
+        return;
+    }
+
+    if (!LaunchReplacementHelper(exePath, newPath, pid)) {
+        DeleteFileW(newPath.c_str());
+        SetStatus(AutoUpdatePhase::Failed, L"无法启动更新重启", true);
+        return;
+    }
+    SetStatus(AutoUpdatePhase::Restarting, L"更新完成，正在重启…");
+    if (g_ownerHwnd) PostMessageW(g_ownerHwnd, WM_QUIT, 0, 0);
+}
+
+DWORD WINAPI WorkerThreadProc(LPVOID) {
+    g_lastCheckMs.store(GetTickCount64());
+    RunUpdateCheck();
+    g_busy.store(false);
+    return 0;
+}
+
+void EnsureWorker() {
+    bool expected = false;
+    if (!g_busy.compare_exchange_strong(expected, true)) return;
+    HANDLE thread = CreateThread(nullptr, 0, WorkerThreadProc, nullptr, 0, nullptr);
+    if (!thread) {
+        g_busy.store(false);
+        return;
+    }
+    CloseHandle(thread);
+}
+
+} // namespace
+
+void AutoUpdateStart(HWND ownerHwnd) {
+    g_ownerHwnd = ownerHwnd;
+    bool expected = false;
+    if (!g_initialized.compare_exchange_strong(expected, true)) return;
+    EnsureWorker();
+}
+
+void AutoUpdateRequestCheck() {
+    if (!g_initialized.load()) return;
+    const ULONGLONG now = GetTickCount64();
+    if (g_busy.load()) return;
+    if (now - g_lastCheckMs.load() < kCheckIntervalMs) {
+        ClearStatusIfStale();
+        return;
+    }
+    EnsureWorker();
+}
+
+AutoUpdateStatus AutoUpdateGetStatus() {
+    std::lock_guard<std::mutex> lock(g_statusMutex);
+    return g_status;
+}
+
+} // namespace nrfw::slim

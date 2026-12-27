@@ -15,6 +15,7 @@
 #error "slim_main.cpp is only built with -DNRFW_SLIM_BUILD"
 #endif
 
+#include "slim_autoupdate.hpp"
 #include "slim_config.hpp"
 #include "theme.hpp"
 #include "trainer_api.hpp"
@@ -658,13 +659,16 @@ void DrawRadar(HDC dc, const Layout& L) {
         AddHit(H_CLOSE, L.close, 0, true);
     }
 
-    // Transient feedback sits inline in the top strip (left of the corner icons),
-    // so it never covers a radar row or adds vertical space.
-    if (!g.snap.lastActionMessage.empty()) {
+    // Transient feedback / auto-update status sits inline in the top strip
+    // (left of the corner icons), so it never covers a row or adds height.
+    const auto upd = slim::AutoUpdateGetStatus();
+    const std::wstring& stripText = g.snap.lastActionMessage.empty() ? upd.message : g.snap.lastActionMessage;
+    if (!stripText.empty()) {
         RECT trc{list.left + S(8), list.top, L.expand.left - S(6), list.top + S(RADAR_STRIP_H)};
-        DrawTextShadowed(dc, g.snap.lastActionMessage, trc, g.fSmall,
-                         g.snap.lastActionSuccess ? kAccentSage : kTextAlert,
-                         DT_LEFT | DT_END_ELLIPSIS);
+        const COLORREF col = g.snap.lastActionMessage.empty()
+                                 ? (upd.isError ? kTextAlert : kAccent)
+                                 : (g.snap.lastActionSuccess ? kAccentSage : kTextAlert);
+        DrawTextShadowed(dc, stripText, trc, g.fSmall, col, DT_LEFT | DT_END_ELLIPSIS);
     }
 
     RECT inner{list.left + S(8), list.top + S(RADAR_STRIP_H), list.right - S(10), list.bottom};
@@ -896,6 +900,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_TIMER: {
+        slim::AutoUpdateRequestCheck();
         if (wp == 1 && g.engine) {
             g.snap = g.engine->GetSnapshot();
             SendSlimMerits(g.snap);
@@ -1028,6 +1033,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     SetWindowPos(hwnd, g.topmost ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     UpdateWindow(hwnd);
+    slim::AutoUpdateStart(hwnd);
 
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
