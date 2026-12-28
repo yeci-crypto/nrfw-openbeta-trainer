@@ -788,14 +788,13 @@ void DrawListPanel(HDC dc, const RECT& panel) {
 void PaintAll(HDC dc, const RECT& cr) {
     g.hits.clear();
 
-    // Only the near-black base keeps the frameless window hit-testable/draggable
-    // (alpha ~1.6%). There is no rectangular plate behind the minimap.
-    FillSolidRect(dc, cr, RGB(1, 1, 1));
+    // Fully transparent base (alpha 0): no rectangular tint or plate outside
+    // the circular minimap, buttons, text and hovered panel plates.
+    FillSolidRect(dc, cr, RGB(0, 0, 0));
     const Layout L = ComputeLayout();
 
-    // Circular minimap is the core and keeps its background fully transparent:
-    // only rings, markers, the player arrow and the rim buttons are drawn.
-    g.radarDisc = g.visualRadar.Paint(dc, L.map, 0, g.snap, g.dpi, g.assets, false);
+    // Circular terrain minimap is the core; everything outside the disc stays transparent.
+    g.radarDisc = g.visualRadar.Paint(dc, L.map, 0, g.snap, g.dpi, g.assets, true);
     DrawMinimapUi(dc, L);
     if (g.showList) DrawListPanel(dc, L.list);
     if (g.showSettings) DrawSettings(dc, L.settings);
@@ -835,13 +834,20 @@ void Present() {
 
     unsigned char* px = static_cast<unsigned char*>(bits);
     const int count = w * h;
+    const auto disc = g.radarDisc;
+    const int r2 = disc.radius * disc.radius;
     for (int i = 0; i < count; ++i) {
         unsigned char* p = px + static_cast<size_t>(i) * 4;
         int m = p[0];
         if (p[1] > m) m = p[1];
         if (p[2] > m) m = p[2];
-        int a = m * 4; // nearly-black base ~1.6%, minimap transparent, plates ~30-56%, any text/mark opaque
+        int a = m * 4; // empty pixels fully transparent, plates ~30-56%, any text/mark opaque
         if (a > 255) a = 255;
+        if (disc.valid) {
+            const int x = i % w, y = i / w;
+            const int dx = x - disc.cx, dy = y - disc.cy;
+            if (dx * dx + dy * dy <= r2) a = 255; // minimap disc stays opaque
+        }
         p[3] = static_cast<unsigned char>(a);
     }
 
@@ -954,6 +960,31 @@ void RefreshHover(int x, int y) {
     }
 }
 
+// Poll cursor position so panel plates and button hovers also work over the
+// fully transparent window areas (alpha 0 pixels do not receive mouse messages).
+void UpdateCursorState() {
+    if (!g.hwnd) return;
+    POINT pt{};
+    RECT cr{};
+    int nx = -1, ny = -1;
+    if (GetCursorPos(&pt) && ScreenToClient(g.hwnd, &pt) && GetClientRect(g.hwnd, &cr) &&
+        pt.x >= 0 && pt.y >= 0 && pt.x < cr.right && pt.y < cr.bottom) {
+        nx = pt.x;
+        ny = pt.y;
+    }
+    if (nx == g.cursorX && ny == g.cursorY) return;
+    g.cursorX = nx;
+    g.cursorY = ny;
+    g.mouseInside = (nx >= 0);
+    if (nx < 0) {
+        g.hoverId = H_NONE;
+        g.hoverArg = 0;
+    } else {
+        RefreshHover(nx, ny);
+    }
+    InvalidateRect(g.hwnd, nullptr, FALSE);
+}
+
 // Hides the whole overlay while any in-game player menu (inventory, map, trade,
 // vendor, enchant, repair, crafting...) is open; restores it when closed.
 void SyncMenuVisibility() {
@@ -1010,6 +1041,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (wp == 1 && g.engine) {
             g.snap = g.engine->GetSnapshot();
             SyncMenuVisibility();
+            if (!g.menuHidden) UpdateCursorState();
             SendSlimMerits(g.snap);
             if (g.snap.shortcutsRevision != g.lastShortcutsRev) {
                 g.lastShortcutsRev = g.snap.shortcutsRevision;
