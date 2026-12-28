@@ -960,31 +960,6 @@ void RefreshHover(int x, int y) {
     }
 }
 
-// Poll cursor position so panel plates and button hovers also work over the
-// fully transparent window areas (alpha 0 pixels do not receive mouse messages).
-void UpdateCursorState() {
-    if (!g.hwnd) return;
-    POINT pt{};
-    RECT cr{};
-    int nx = -1, ny = -1;
-    if (GetCursorPos(&pt) && ScreenToClient(g.hwnd, &pt) && GetClientRect(g.hwnd, &cr) &&
-        pt.x >= 0 && pt.y >= 0 && pt.x < cr.right && pt.y < cr.bottom) {
-        nx = pt.x;
-        ny = pt.y;
-    }
-    if (nx == g.cursorX && ny == g.cursorY) return;
-    g.cursorX = nx;
-    g.cursorY = ny;
-    g.mouseInside = (nx >= 0);
-    if (nx < 0) {
-        g.hoverId = H_NONE;
-        g.hoverArg = 0;
-    } else {
-        RefreshHover(nx, ny);
-    }
-    InvalidateRect(g.hwnd, nullptr, FALSE);
-}
-
 // Hides the whole overlay while any in-game player menu (inventory, map, trade,
 // vendor, enchant, repair, crafting...) is open; restores it when closed.
 void SyncMenuVisibility() {
@@ -1041,7 +1016,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (wp == 1 && g.engine) {
             g.snap = g.engine->GetSnapshot();
             SyncMenuVisibility();
-            if (!g.menuHidden) UpdateCursorState();
             SendSlimMerits(g.snap);
             if (g.snap.shortcutsRevision != g.lastShortcutsRev) {
                 g.lastShortcutsRev = g.snap.shortcutsRevision;

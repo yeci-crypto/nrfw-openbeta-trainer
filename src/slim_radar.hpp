@@ -106,7 +106,16 @@ public:
         if (!showBackdrop) {
             // Transparent at rest: leave the terrain area untouched.
         } else if (mapped) {
-            BitBlt(dc, rect.left, rect.top, w, h, bgDc_, 0, 0, SRCCOPY);
+            // Blit only inside the circle; pixels outside the disc stay alpha 0.
+            HRGN clip = CreateEllipticRgn(cx - radius, cy - radius, cx + radius + 1, cy + radius + 1);
+            if (clip) {
+                const int saved = SaveDC(dc);
+                if (saved && SelectClipRgn(dc, clip) != ERROR) {
+                    BitBlt(dc, rect.left, rect.top, w, h, bgDc_, 0, 0, SRCCOPY);
+                }
+                DeleteObject(clip);
+                if (saved) RestoreDC(dc, saved);
+            }
         } else {
             HRGN clip = CreateEllipticRgn(cx - radius, cy - radius, cx + radius + 1, cy + radius + 1);
             if (clip) {
