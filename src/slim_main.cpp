@@ -152,6 +152,7 @@ struct App {
     bool menuHidden = false;
     int cursorX = -1;
     int cursorY = -1;
+    HWND prevForeground = nullptr; // window focused before clicking the overlay
 
     std::vector<Hit> hits;
     int hoverId = H_NONE;
@@ -960,6 +961,29 @@ void RefreshHover(int x, int y) {
     }
 }
 
+// Remembers the last non-overlay foreground window so a mouse click on the
+// external trainer never leaves game focus stolen by this tool window.
+void TrackForegroundWindow() {
+    const HWND fg = GetForegroundWindow();
+    if (!fg || fg == g.hwnd) return;
+    DWORD fgPid = 0;
+    GetWindowThreadProcessId(fg, &fgPid);
+    if (fgPid == GetCurrentProcessId()) return;
+    if (IsWindow(fg)) g.prevForeground = fg;
+}
+
+void RestorePreviousFocus() {
+    if (!g.prevForeground || !IsWindow(g.prevForeground)) return;
+    if (GetForegroundWindow() != g.hwnd) return; // already back on the game/other app
+    const HWND fg = GetForegroundWindow();
+    const DWORD fgThread = GetWindowThreadProcessId(fg, nullptr);
+    const DWORD curThread = GetCurrentThreadId();
+    const bool attached = fgThread != 0 && fgThread != curThread &&
+                          AttachThreadInput(curThread, fgThread, TRUE) != FALSE;
+    SetForegroundWindow(g.prevForeground);
+    if (attached) AttachThreadInput(curThread, fgThread, FALSE);
+}
+
 // Hides the whole overlay while any in-game player menu (inventory, map, trade,
 // vendor, enchant, repair, crafting...) is open; restores it when closed.
 void SyncMenuVisibility() {
@@ -1013,6 +1037,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_TIMER: {
         slim::AutoUpdateRequestCheck();
+        TrackForegroundWindow();
         if (wp == 1 && g.engine) {
             g.snap = g.engine->GetSnapshot();
             SyncMenuVisibility();
@@ -1039,6 +1064,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_ERASEBKGND:
         return 1;
+    case WM_MOUSEACTIVATE:
+        // Remember the game/other window that had focus before this click; the
+        // click handler returns focus to it immediately afterwards.
+        TrackForegroundWindow();
+        return MA_ACTIVATE;
     case WM_MOUSEMOVE: {
         const int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
         g.mouseInside = true;
@@ -1072,19 +1102,25 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         break;
     }
     case WM_LBUTTONDOWN: {
+        TrackForegroundWindow();
         const int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
         for (auto it = g.hits.rbegin(); it != g.hits.rend(); ++it) {
             if (x >= it->rc.left && x < it->rc.right && y >= it->rc.top && y < it->rc.bottom) {
-                if (!it->enabled) return 0;
+                if (!it->enabled) { RestorePreviousFocus(); return 0; }
                 Activate(it->id, it->arg);
+                RestorePreviousFocus();
                 return 0;
             }
         }
         // Any blank area drags the frameless window.
         ReleaseCapture();
         SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+        RestorePreviousFocus();
         return 0;
     }
+    case WM_LBUTTONUP:
+        RestorePreviousFocus();
+        return 0;
     case WM_EXITSIZEMOVE: {
         RECT wr{};
         if (GetWindowRect(hwnd, &wr)) {
@@ -1092,6 +1128,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g.cfg.posY = wr.top;
             SaveConfig();
         }
+        RestorePreviousFocus();
         return 0;
     }
     case WM_SIZE:
@@ -1147,7 +1184,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
         return 1;
     }
     g.engine->SetShortcutsScanEnabled(true);
-    ShowWindow(hwnd, nCmdShow);
+    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     SetWindowPos(hwnd, g.topmost ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     UpdateWindow(hwnd);
