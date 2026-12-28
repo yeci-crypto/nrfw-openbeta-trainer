@@ -37,4 +37,13 @@ void AutoUpdateRequestCheck();
 // Thread-safe snapshot for painting the top strip.
 AutoUpdateStatus AutoUpdateGetStatus();
 
+// Whether this instance can replace its own EXE automatically. Probes write
+// access to the executable's directory once and caches the result.
+bool AutoUpdateCanSelfReplace();
+
+// True when the most recent update check or update attempt failed (network,
+// release metadata, download, verification or replacement); cleared on the next
+// successful check.
+bool AutoUpdateLastCheckFailed();
+
 } // namespace nrfw::slim

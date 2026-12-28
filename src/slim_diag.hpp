@@ -17,6 +17,9 @@ namespace nrfw::slim::diag {
 // session's log + marker.
 void Init(HINSTANCE inst);
 
+// Version string of this slim build, e.g. L"0.4.8-slim".
+const wchar_t* Version();
+
 // Call on normal shutdown: logs the exit and clears the running marker so the
 // next start does not report an abnormal exit.
 void Shutdown();

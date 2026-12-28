@@ -95,13 +95,17 @@ constexpr COLORREF kRadarWell  = RGB(0x20, 0x1E, 0x20); // translucent settings 
 constexpr COLORREF kFinleyGold = RGB(0xFF, 0xE2, 0x3D); // Finley message / minimap star
 constexpr COLORREF kSimLinkCol = RGB(0x76, 0xE7, 0xCE); // clickable simulator link message
 constexpr COLORREF kPendingCol = RGB(0xFF, 0x8C, 0x42); // clickable abnormal-log reminder
+constexpr COLORREF kUpdateCol = RGB(0x9E, 0xD8, 0xFF); // version / auto-update status message
+constexpr COLORREF kUpdateWarnCol = RGB(0xFF, 0xB8, 0x6A); // auto-update unavailable / failed message
 constexpr ULONGLONG kMsgRotateMs = 30000; // message strip slot length (30 s)
 constexpr const wchar_t* kSimulatorUrl = L"https://yeci-crypto.github.io/nrftw-simulator/";
+constexpr const wchar_t* kReleasesUrl = L"https://github.com/yeci-crypto/nrfw-openbeta-trainer/releases/latest";
 
 enum HitId : int {
     H_NONE = 0,
     H_MSG_SIM,       // message strip: open simulator URL
     H_MSG_ABNORMAL,  // message strip: open pending crash package and reset it
+    H_MSG_UPDATE,    // message strip: open releases page for manual update
     H_PIN,       // 4 o'clock: pin / unpin
     H_MAPCFG,    // 5 o'clock: minimap marker config panel
     H_LIST,      // 6 o'clock: shortcut message list panel
@@ -917,6 +921,24 @@ std::wstring FinleyLocationText() {
     return text;
 }
 
+// Current version plus auto-update capability / failure hint for the strip.
+// `warn` is true when automatic replacement is unavailable or the last check failed.
+std::wstring VersionUpdateText(bool& warn) {
+    std::wstring text = L"v";
+    text += slim::diag::Version();
+    if (!slim::AutoUpdateCanSelfReplace()) {
+        warn = true;
+        text += L" · 自动更新不可用 · 点击手动下载";
+    } else if (slim::AutoUpdateLastCheckFailed()) {
+        warn = true;
+        text += L" · 自动更新检查失败 · 点击手动下载";
+    } else {
+        warn = false;
+        text += L" · 自动更新可用 · 失败请手动下载";
+    }
+    return text;
+}
+
 void DrawMinimapUi(HDC dc, const Layout& L) {
     const COLORREF iconCol = RGB(0xEC, 0xE8, 0xE8);
     const COLORREF iconHover = RGB(0xFF, 0xFF, 0xFF);
@@ -963,9 +985,10 @@ void DrawMinimapUi(HDC dc, const Layout& L) {
     }
 
     // Message strip below the minimap: 30 s slots. The first three cycles each
-    // launch include the clickable simulator announcement and (when a previous
-    // abnormal exit is pending) the clickable abnormal-log reminder; afterwards
-    // the strip alternates between the latest message and Finley's location, with
+    // launch include the clickable simulator announcement, the clickable version /
+    // auto-update status and (when a previous abnormal exit is pending) the
+    // clickable abnormal-log reminder; afterwards the strip cycles through the
+    // latest message, Finley's location and the version/auto-update status, with
     // each special announcement still having a 10% chance per slot.
     const auto upd = slim::AutoUpdateGetStatus();
     const bool hasAction = !g.snap.lastActionMessage.empty();
@@ -976,15 +999,17 @@ void DrawMinimapUi(HDC dc, const Layout& L) {
     const ULONGLONG elapsed = g.startTickMs ? (GetTickCount64() - g.startTickMs) : 0;
     const int slot = static_cast<int>((elapsed / kMsgRotateMs) % 100000ULL);
 
-    int kinds[4] = {0, 1, 0, 0}; // 0 latest message, 1 Finley, 2 simulator, 3 abnormal log
-    int kindCount = 2;
+    // kind: 0 latest message/update status, 1 Finley, 2 simulator, 3 abnormal log, 4 version/auto-update
+    const int baseKinds[3] = {0, 1, 4};
+    int kinds[5] = {0, 1, 4, 0, 0};
+    int kindCount = 3;
     kinds[kindCount++] = 2;
     if (g.launchHadPending) kinds[kindCount++] = 3;
-    int wantKind = slot % 2;
+    int wantKind = baseKinds[slot % 3];
     const int fixedSlots = kindCount * 3;
-    if (kindCount > 2 && slot < fixedSlots) {
+    if (slot < fixedSlots) {
         wantKind = kinds[slot % kindCount];
-    } else if (kindCount > 2) {
+    } else {
         // Deterministic per-slot pseudo-random roll (stable across repaints).
         auto roll = [](uint64_t key) -> double {
             key += 0x9E3779B97F4A7C15ULL;
@@ -1018,6 +1043,14 @@ void DrawMinimapUi(HDC dc, const Layout& L) {
             clickHit = H_MSG_ABNORMAL;
             return true;
         }
+        if (kind == 4) {
+            bool warn = false;
+            stripText = VersionUpdateText(warn);
+            col = IsHover(H_MSG_UPDATE, 0) ? RGB(0xFF, 0xFF, 0xFF)
+                                           : (warn ? kUpdateWarnCol : kUpdateCol);
+            clickHit = H_MSG_UPDATE;
+            return true;
+        }
         if (kind == 1) {
             if (finText.empty()) return false;
             stripText = finText;
@@ -1034,7 +1067,11 @@ void DrawMinimapUi(HDC dc, const Layout& L) {
     if (!resolve(wantKind)) {
         clickHit = H_NONE;
         col = msgCol;
-        if (!resolve(0)) resolve(1);
+        stripText.clear();
+        const int fallback[3] = {0, 1, 4};
+        for (int k : fallback) {
+            if (k != wantKind && resolve(k)) break;
+        }
     }
     if (!stripText.empty()) {
         RECT trc{L.msg.left + S(10), L.msg.top + S(2), L.msg.right - S(10), L.msg.bottom + S(2)};
@@ -1186,6 +1223,11 @@ void Activate(int id, int arg) {
     } else if (id == H_MSG_ABNORMAL) {
         slim::diag::Log(L"UI", L"open pending abnormal report and reset");
         slim::diag::OpenPendingReportAndReset(g.hwnd);
+        InvalidateRect(g.hwnd, nullptr, FALSE);
+        return;
+    } else if (id == H_MSG_UPDATE) {
+        slim::diag::Log(L"UI", L"open releases page: %ls", kReleasesUrl);
+        ShellExecuteW(nullptr, L"open", kReleasesUrl, nullptr, nullptr, SW_SHOWNORMAL);
         InvalidateRect(g.hwnd, nullptr, FALSE);
         return;
     } else if (id == H_LIST) {

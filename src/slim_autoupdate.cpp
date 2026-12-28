@@ -48,6 +48,7 @@ AutoUpdateStatus g_status;
 std::atomic<bool> g_busy{false};
 std::atomic<bool> g_initialized{false};
 std::atomic<ULONGLONG> g_lastCheckMs{0};
+std::atomic<bool> g_lastCheckFailed{false};
 HWND g_ownerHwnd = nullptr;
 
 void SetStatus(AutoUpdatePhase phase, std::wstring message, bool isError = false) {
@@ -715,6 +716,22 @@ void CleanupStaleTempFiles(const std::wstring& exeDir) {
     FindClose(h);
 }
 
+bool ProbeSelfReplaceCapability() {
+    const std::wstring exePath = GetOwnExePath();
+    if (exePath.empty()) return false;
+    const DWORD attrs = GetFileAttributesW(exePath.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_READONLY)) return false;
+    const std::wstring exeDir = DirectoryOf(exePath);
+    if (exeDir.empty()) return false;
+    const std::wstring probePath = JoinPath(
+        exeDir, L".slim_write_probe_" + std::to_wstring(GetCurrentProcessId()) + L".tmp");
+    HANDLE probe = CreateFileW(probePath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                               FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    if (probe == INVALID_HANDLE_VALUE) return false;
+    CloseHandle(probe);
+    return true;
+}
+
 void RunUpdateCheck() {
     const std::wstring exePath = GetOwnExePath();
     if (exePath.empty()) return;
@@ -726,6 +743,7 @@ void RunUpdateCheck() {
     if (!HttpGet(kApiUrl,
                  L"User-Agent: NRFW-Slim-Updater/1.0\r\nAccept: application/vnd.github+json\r\nCache-Control: no-cache\r\n",
                  kMaxApiBytes, &apiJson, nullptr)) {
+        g_lastCheckFailed.store(true);
         SetStatus(AutoUpdatePhase::Failed, L"更新检查失败", true);
         return;
     }
@@ -733,22 +751,26 @@ void RunUpdateCheck() {
     ReleaseInfo rel{};
     if (!ParseReleases(apiJson, rel) || rel.sha256.size() != 64 || rel.downloadUrl.empty() ||
         !HasAllowedDownloadHost(rel.downloadUrl)) {
+        g_lastCheckFailed.store(true);
         SetStatus(AutoUpdatePhase::Failed, L"更新信息无效", true);
         return;
     }
 
     std::string localSha;
     if (!ComputeFileSha256(exePath, localSha)) {
+        g_lastCheckFailed.store(true);
         SetStatus(AutoUpdatePhase::Failed, L"校验当前程序失败", true);
         return;
     }
     if (localSha == rel.sha256) {
+        g_lastCheckFailed.store(false);
         SetStatus(AutoUpdatePhase::Idle, {});
         return;
     }
     const uint64_t localWrittenFt = GetFileWriteTimeFt(exePath);
     if (rel.assetUpdatedFt != 0 && localWrittenFt != 0 && localWrittenFt > rel.assetUpdatedFt) {
         // Newer local/dev build than the published attachment: keep running this build.
+        g_lastCheckFailed.store(false);
         SetStatus(AutoUpdatePhase::Idle, {});
         return;
     }
@@ -764,6 +786,7 @@ void RunUpdateCheck() {
                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     }
     if (file == INVALID_HANDLE_VALUE) {
+        g_lastCheckFailed.store(true);
         SetStatus(AutoUpdatePhase::Failed, L"无法写入更新文件", true);
         return;
     }
@@ -773,6 +796,7 @@ void RunUpdateCheck() {
     CloseHandle(file);
     if (!downloaded) {
         DeleteFileW(newPath.c_str());
+        g_lastCheckFailed.store(true);
         SetStatus(AutoUpdatePhase::Failed, L"下载更新失败", true);
         return;
     }
@@ -784,21 +808,25 @@ void RunUpdateCheck() {
     if (!sizeOk || (rel.sizeBytes > 0 && static_cast<uint64_t>(fileSize.QuadPart) != rel.sizeBytes) ||
         fileSize.QuadPart < 1024 || !HasPeHeader(newPath)) {
         DeleteFileW(newPath.c_str());
+        g_lastCheckFailed.store(true);
         SetStatus(AutoUpdatePhase::Failed, L"更新文件校验失败", true);
         return;
     }
     std::string newSha;
     if (!ComputeFileSha256(newPath, newSha) || newSha != rel.sha256) {
         DeleteFileW(newPath.c_str());
+        g_lastCheckFailed.store(true);
         SetStatus(AutoUpdatePhase::Failed, L"更新文件哈希不匹配", true);
         return;
     }
 
     if (!LaunchReplacementHelper(exePath, newPath, pid)) {
         DeleteFileW(newPath.c_str());
+        g_lastCheckFailed.store(true);
         SetStatus(AutoUpdatePhase::Failed, L"无法启动更新重启", true);
         return;
     }
+    g_lastCheckFailed.store(false);
     SetStatus(AutoUpdatePhase::Restarting, L"更新完成，正在重启…");
     if (g_ownerHwnd) PostMessageW(g_ownerHwnd, WM_QUIT, 0, 0);
 }
@@ -844,6 +872,15 @@ void AutoUpdateRequestCheck() {
 AutoUpdateStatus AutoUpdateGetStatus() {
     std::lock_guard<std::mutex> lock(g_statusMutex);
     return g_status;
+}
+
+bool AutoUpdateCanSelfReplace() {
+    static const bool can = ProbeSelfReplaceCapability();
+    return can;
+}
+
+bool AutoUpdateLastCheckFailed() {
+    return g_lastCheckFailed.load();
 }
 
 } // namespace nrfw::slim

@@ -577,6 +577,8 @@ void AppendFileIfExists(std::vector<ZipItem>& items, const std::string& zipName,
 
 } // namespace
 
+const wchar_t* Version() { return kVersion; }
+
 void Log(const wchar_t* tag, const wchar_t* fmt, ...) {
     wchar_t msg[900]{};
     va_list ap;
