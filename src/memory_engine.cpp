@@ -890,6 +890,7 @@ struct ActiveWorldContext : WorldIdentity {
     bool rosterPending = false;
     uintptr_t verifiedFrame = 0;
     uintptr_t predictedFrame = 0;
+    uintptr_t playersApi = 0;
     FrameEcsCache verEcs{};
     FrameEcsCache predEcs{};
     ComponentLoc verHealthLoc{};
@@ -5318,6 +5319,20 @@ struct TrainerEngine::Impl {
     int32_t offActiveViewFrame = 0x20;
     int32_t offViewFrameSessionHandler = 0x1B0;
     int32_t offViewFramePlayers = 0x70;
+    // Read-only player menu (HUD) state chain resolved by class/field name.
+    bool uiMenuResolved = false;
+    ULONGLONG uiMenuLastResolveMs = 0;
+    uintptr_t uiViewsApiClass = 0;
+    uintptr_t uiViewStateClass = 0;
+    uintptr_t uiControllerViewClass = 0;
+    uintptr_t uiPlayerMenuClass = 0;
+    int32_t offUiPlayerRefToState = 0x38;       // PlayerViewsAPI.m_playerRefToState
+    int32_t offUiEntityToState = 0x30;          // PlayerViewsAPI.m_entityToState
+    int32_t offUiViewStateControllerView = 0x30; // PlayerViewState.M_PlayerControllerView
+    int32_t offUiControllerViewMenu = 0x410;    // PlayerControllerView.m_menu
+    int32_t offUiMenuStateMachine = 0x260;      // PlayerMenu.m_uiStateMachine
+    int32_t offUiMenuClosedState = 0x28;        // PlayerMenu.ClosedState
+    int32_t offUiStateMachineCurrentState = 0x10; // StackedStateMachine.<CurrentState>k__BackingField
     int32_t offAttrCerimCoreCurrency = 0;
     int32_t minAttrCompStride = 0;
     bool attrFieldResolved = false;
@@ -6053,6 +6068,19 @@ struct TrainerEngine::Impl {
         offActiveViewFrame = 0x20;
         offViewFrameSessionHandler = 0x1B0;
         offViewFramePlayers = 0x70;
+        uiMenuResolved = false;
+        uiMenuLastResolveMs = 0;
+        uiViewsApiClass = 0;
+        uiViewStateClass = 0;
+        uiControllerViewClass = 0;
+        uiPlayerMenuClass = 0;
+        offUiPlayerRefToState = 0x38;
+        offUiEntityToState = 0x30;
+        offUiViewStateControllerView = 0x30;
+        offUiControllerViewMenu = 0x410;
+        offUiMenuStateMachine = 0x260;
+        offUiMenuClosedState = 0x28;
+        offUiStateMachineCurrentState = 0x10;
         offAttrCerimCoreCurrency = 0;
         offAttrPurchasedCores = -1;
         minAttrCompStride = 0;
@@ -8094,6 +8122,7 @@ struct TrainerEngine::Impl {
             !proc.Read(predictedFrame + kOffFrameActivePlayers, predictedPlayers)) {
             return fail(WorldResolveFailure::PlayerLinkMismatch);
         }
+        out.playersApi = playersApi;
         const uint32_t localBit = 1u << (out.playerRef - 1);
         if ((activePlayers & predictedPlayers & localBit) == 0) {
             return fail(WorldResolveFailure::LocalBitMissing);
@@ -14052,7 +14081,88 @@ struct TrainerEngine::Impl {
     }
 
     // P1-1: Single bulk ReadBytes per component + reuse cached verHealthLoc
+    // Read-only player menu state. Menu open == stateMachine.CurrentState != PlayerMenu.ClosedState,
+    // matching Moon.Forsaken.PlayerMenu.get_IsOpen(). Never writes game memory.
+    bool EnsureUiMenuResolved() {
+        if (uiMenuResolved) return true;
+        const ULONGLONG now = GetTickCount64();
+        if (uiMenuLastResolveMs != 0 && now - uiMenuLastResolveMs < 500) return false;
+        uiMenuLastResolveMs = now;
+        if (!il2cpp.IsInitialized()) return false;
+        auto findCls = [this](const char* imageName, const char* ns, const char* name) -> uintptr_t {
+            uintptr_t c = il2cpp.FindClass(proc, imageName, ns, name);
+            if (c == 0) c = il2cpp.FindClass(proc, "", ns, name);
+            return c;
+        };
+        if (uiViewsApiClass == 0)
+            uiViewsApiClass = findCls("__forsaken.dll", "Moon.ViewSynchronization.Player", "PlayerViewsAPI");
+        if (uiViewStateClass == 0)
+            uiViewStateClass = findCls("__forsaken.dll", "Moon.ViewSynchronization.Player", "PlayerViewState");
+        if (uiControllerViewClass == 0)
+            uiControllerViewClass = findCls("__forsaken.dll", "Moon.Forsaken", "PlayerControllerView");
+        if (uiPlayerMenuClass == 0)
+            uiPlayerMenuClass = findCls("__forsaken.dll", "Moon.Forsaken", "PlayerMenu");
+        if (uiViewsApiClass == 0 || uiViewStateClass == 0 || uiControllerViewClass == 0 || uiPlayerMenuClass == 0)
+            return false;
+        int32_t dyn = 0;
+        auto pick = [&](uintptr_t klass, const char* field, int32_t& target, int32_t hi) {
+            if (il2cpp.GetFieldOffset(proc, klass, field, dyn, true) && dyn >= 0x10 && dyn <= hi)
+                target = dyn;
+        };
+        pick(uiViewsApiClass, "m_playerRefToState", offUiPlayerRefToState, 0x400);
+        pick(uiViewsApiClass, "m_entityToState", offUiEntityToState, 0x400);
+        pick(uiViewStateClass, "M_PlayerControllerView", offUiViewStateControllerView, 0x400);
+        pick(uiControllerViewClass, "m_menu", offUiControllerViewMenu, 0x2000);
+        pick(uiPlayerMenuClass, "m_uiStateMachine", offUiMenuStateMachine, 0x2000);
+        pick(uiPlayerMenuClass, "ClosedState", offUiMenuClosedState, 0x2000);
+        uiMenuResolved = true;
+        return true;
+    }
+
+    bool ReadPlayerMenuOpen(const ActiveWorldContext& world) {
+        const uintptr_t api = world.playersApi;
+        if (!ProcessMemory::IsValidUserAddress(api) || !EnsureUiMenuResolved()) return false;
+        auto validPtr = [](uintptr_t p) noexcept {
+            return p >= 0x10000 && ProcessMemory::IsValidUserAddress(p);
+        };
+        const int32_t dictOffsets[2] = {offUiEntityToState, offUiPlayerRefToState};
+        for (int d = 0; d < 2; ++d) {
+            if (dictOffsets[d] < 0x10) continue;
+            uintptr_t dict = 0;
+            if (!proc.ReadPointer(api + static_cast<size_t>(dictOffsets[d]), dict) || !validPtr(dict)) continue;
+            uintptr_t entries = 0;
+            int32_t count = 0;
+            if (!proc.ReadPointer(dict + 0x18, entries) || !validPtr(entries)) continue;
+            if (!proc.Read<int32_t>(dict + 0x20, count) || count <= 0 || count > 32) continue;
+            for (int32_t i = 0; i < count && i < 8; ++i) {
+                uintptr_t state = 0;
+                if (!proc.ReadPointer(entries + 0x20 + static_cast<size_t>(i) * 0x18 + 0x10, state) ||
+                    !validPtr(state)) continue;
+                uintptr_t klass = 0;
+                if (!proc.ReadPointer(state, klass) || klass != uiViewStateClass) continue;
+                int32_t owner = 0;
+                if (!proc.Read<int32_t>(state + 0x20, owner) || owner != world.playerRef) continue;
+                uintptr_t controller = 0, menu = 0;
+                if (!proc.ReadPointer(state + static_cast<size_t>(offUiViewStateControllerView), controller) ||
+                    !validPtr(controller)) continue;
+                if (!proc.ReadPointer(controller, klass) || klass != uiControllerViewClass) continue;
+                if (!proc.ReadPointer(controller + static_cast<size_t>(offUiControllerViewMenu), menu) ||
+                    !validPtr(menu)) continue;
+                if (!proc.ReadPointer(menu, klass) || klass != uiPlayerMenuClass) continue;
+                uintptr_t stateMachine = 0, closedState = 0, currentState = 0;
+                if (!proc.ReadPointer(menu + static_cast<size_t>(offUiMenuStateMachine), stateMachine) ||
+                    !validPtr(stateMachine)) return false;
+                if (!proc.ReadPointer(menu + static_cast<size_t>(offUiMenuClosedState), closedState)) return false;
+                if (!proc.ReadPointer(stateMachine + static_cast<size_t>(offUiStateMachineCurrentState),
+                                      currentState)) return false;
+                return currentState != 0 && currentState != closedState;
+            }
+        }
+        return false;
+    }
+
     void ReadHeroSnapshot(const ActiveWorldContext& world, LiveSnapshot& out) {
+        out.playerMenuOpen = ReadPlayerMenuOpen(world);
         // Health (already located in Gate 7 — 1 bulk RPM)
         if (world.verHealthLoc.Valid()) {
             uint8_t buf[kHealthComponentSize]{};

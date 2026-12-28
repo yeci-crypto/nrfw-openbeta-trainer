@@ -636,6 +636,9 @@ struct LiveSnapshot {
     // Connection & frame state
     bool connected = false;
     bool inWorld = false;
+    // Read-only UI state: Moon.Forsaken.PlayerMenu reports any player menu screen
+    // (inventory, map, trade, vendor, enchant, repair, crafting...) as open.
+    bool playerMenuOpen = false;
     bool coopAvailable = false;
     int32_t localPlayer = 0;
     int32_t playerCount = 0;

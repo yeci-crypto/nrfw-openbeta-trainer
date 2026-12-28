@@ -5,8 +5,9 @@
 // five-step exp/insight/gather multipliers, weather + time + vendor restock,
 // and a compact nearby-shortcut radar. Every other capability is compiled out.
 //
-// Minimal square-cornered frameless overlay: the radar is the only thing shown
-// at rest; every other control sits in one drawer toggled from the map corner.
+// Minimal frameless overlay centred on a circular terrain minimap with no
+// rectangular backdrop. Four round rim buttons at 5/6/7/8 o'clock pin the window,
+// open the shortcut-list panel and settings panel downward, or close the app.
 // Switches use an orange-red accent track with a square knob; option groups use
 // flat neutral segmented cells with an accent selected cell. The window starts
 // pinned on top; the corner pin icon shows 丅 while pinned, 丄 when unpinned.
@@ -39,12 +40,15 @@ namespace {
 
 // ------------------------------------------------------------------ metrics
 constexpr int WIN_W = 300;
-constexpr int RADAR_ROWS = 6;                 // default placeholder row count when no shortcuts
+// Circular minimap is the core; shortcut list and settings panels hang below it.
+constexpr int MAP_AREA_H = 300;
+constexpr int MAP_CX = 150;
+constexpr int MAP_CY = 150;
+constexpr int MAP_RADIUS = 136;
+constexpr int RIM_BTN_R = 14;       // circular rim buttons at 5/6/7/8 o'clock
 constexpr int RADAR_ROW_H = 21;
-constexpr int RADAR_STRIP_H = 20; // short strip for the small corner icon buttons
-constexpr int RADAR_MAP_H = 268;  // terrain radar area below the strip
 constexpr int COMBAT_H = 152;
-constexpr int WORLD_H = 168;
+constexpr int WORLD_H = 134;        // no radar toggle row (minimap is always visual)
 constexpr int CONTENT_H = COMBAT_H + WORLD_H;
 constexpr int kNoPos = -100000;
 constexpr int kTimePresetCount = 5;
@@ -84,9 +88,10 @@ constexpr COLORREF kRadarWell  = RGB(0x20, 0x1E, 0x20); // translucent settings 
 
 enum HitId : int {
     H_NONE = 0,
-    H_EXPAND,
-    H_PIN,
-    H_CLOSE,
+    H_PIN,       // 5 o'clock: pin / unpin
+    H_LIST,      // 6 o'clock: shortcut message list panel
+    H_SETTINGS,  // 7 o'clock: settings panel
+    H_CLOSE,     // 8 o'clock: close
     H_LOCK,
     H_PARRY,
     H_EXP,
@@ -95,7 +100,6 @@ enum HitId : int {
     H_WEATHER,
     H_TIME,
     H_RESTOCK,
-    H_RADAR,
 };
 
 struct Hit {
@@ -140,7 +144,12 @@ struct App {
     SlimConfig cfg;
     LiveSnapshot snap;
     bool topmost = true;
-    bool expandSettings = false;
+    bool showList = false;
+    bool showSettings = false;
+    bool mouseInside = false;
+    bool menuHidden = false;
+    int cursorX = -1;
+    int cursorY = -1;
 
     std::vector<Hit> hits;
     int hoverId = H_NONE;
@@ -345,39 +354,49 @@ void SendSlimMerits(const LiveSnapshot& s) {
 
 // ------------------------------------------------------------------ layout
 struct Layout {
-    RECT radar{};
-    RECT expand{};
-    RECT pin{};
-    RECT close{};
-    RECT content{};
+    RECT map{};
+    RECT pinBtn{};
+    RECT listBtn{};
+    RECT settingsBtn{};
+    RECT closeBtn{};
+    RECT list{};
+    RECT settings{};
+    int listH = 0;
     int totalH = 0;
 };
 
-int RadarRowsShown() {
+int ListPanelHeight() {
     const int n = static_cast<int>(g.rows.size());
-    return n > 0 ? n : RADAR_ROWS; // empty list keeps the default placeholder height
+    return n > 0 ? (12 + n * RADAR_ROW_H + 8) : 44;
+}
+
+// Circular rim button anchored on the minimap circumference (clockwise from 12 o'clock).
+RECT RimButtonRect(int clockHour) {
+    constexpr double kPi = 3.14159265358979323846;
+    const double angle = static_cast<double>(clockHour) * kPi / 6.0;
+    const int cx = MAP_CX + static_cast<int>(std::lround(MAP_RADIUS * std::sin(angle)));
+    const int cy = MAP_CY - static_cast<int>(std::lround(MAP_RADIUS * std::cos(angle)));
+    return Sc(cx - RIM_BTN_R, cy - RIM_BTN_R, cx + RIM_BTN_R, cy + RIM_BTN_R);
 }
 
 Layout ComputeLayout() {
     Layout L{};
-    const int radarH = g.cfg.radar
-        ? (RADAR_STRIP_H + RADAR_MAP_H)
-        : (RADAR_STRIP_H + RadarRowsShown() * RADAR_ROW_H);
-    L.radar = Sc(0, 0, WIN_W, radarH);
+    L.map = Sc(0, 0, WIN_W, MAP_AREA_H);
 
-    // Three small icon buttons live inside the map's top-right corner.
-    const int btn = 16, btnGap = 2, btnTop = 2;
-    const int closeR = WIN_W - 4, closeL = closeR - btn;
-    L.close = Sc(closeL, btnTop, closeR, btnTop + btn);
-    const int pinR = closeL - btnGap, pinL = pinR - btn;
-    L.pin = Sc(pinL, btnTop, pinR, btnTop + btn);
-    const int expR = pinL - btnGap, expL = expR - btn;
-    L.expand = Sc(expL, btnTop, expR, btnTop + btn);
+    // Four circular buttons ride the minimap circle: pin(5), list(6), settings(7), close(8).
+    L.pinBtn = RimButtonRect(5);
+    L.listBtn = RimButtonRect(6);
+    L.settingsBtn = RimButtonRect(7);
+    L.closeBtn = RimButtonRect(8);
 
-    // The settings plate sits flush under the map and spans the full width/height.
-    int y = radarH;
-    if (g.expandSettings) {
-        L.content = Sc(0, y, WIN_W, y + CONTENT_H);
+    int y = MAP_AREA_H;
+    if (g.showList) {
+        L.listH = ListPanelHeight();
+        L.list = Sc(0, y, WIN_W, y + L.listH);
+        y += L.listH;
+    }
+    if (g.showSettings) {
+        L.settings = Sc(0, y, WIN_W, y + CONTENT_H);
         y += CONTENT_H;
     }
     L.totalH = y;
@@ -464,15 +483,6 @@ void DrawBar(HDC dc, int cx, int cy, int len, int thick, COLORREF col) {
     FillSolidRect(dc, RECT{cx - len / 2, cy - thick / 2, cx - len / 2 + len, cy - thick / 2 + thick}, col);
 }
 
-// Expand icon: horizontal + vertical cross while collapsed, a single horizontal bar while expanded.
-void DrawExpandIcon(HDC dc, int cx, int cy, bool expanded, COLORREF col) {
-    const int len = S(9), thick = std::max(1, S(1));
-    DrawBar(dc, cx, cy, len, thick, col);
-    if (!expanded) {
-        FillSolidRect(dc, RECT{cx - thick / 2, cy - len / 2, cx - thick / 2 + thick, cy - len / 2 + len}, col);
-    }
-}
-
 // Pin icon reflects current state: 丅 (top bar + downward stem) when pinned/topmost,
 // 丄 (bottom bar + upward stem) when not topmost.
 void DrawPinIcon(HDC dc, int cx, int cy, bool pinned, COLORREF col) {
@@ -489,8 +499,8 @@ void DrawPinIcon(HDC dc, int cx, int cy, bool pinned, COLORREF col) {
     }
 }
 
-void DrawCloseIcon(HDC dc, int cx, int cy, COLORREF col) {
-    const int r = S(3);
+void DrawCloseIcon(HDC dc, int cx, int cy, COLORREF col, int radius = 0) {
+    const int r = radius > 0 ? radius : S(3);
     HPEN pen = CreatePen(PS_SOLID, std::max(1, S(1)), col);
     HGDIOBJ op = SelectObject(dc, pen);
     MoveToEx(dc, cx - r, cy - r, nullptr);
@@ -617,20 +627,16 @@ void DrawWorldBlock(HDC dc, const RECT& c) {
         y += S(26) + S(6);
     }
 
-    // Visual terrain radar switch (replaces the transparent text list when on).
-    {
-        RECT row{left, y, right, y + S(28)};
-        DrawText1(dc, L"可视化雷达", RECT{left + S(4), row.top, right - S(48), row.bottom},
-                  g.fBody, kCtlLabel, DT_LEFT);
-        RECT swrc{right - S(36), row.top + S(4), right, row.top + S(24)};
-        DrawSwitch(dc, swrc, g.cfg.radar, true);
-        AddHit(H_RADAR, row, 0, true);
-    }
+}
+
+bool CursorInRect(const RECT& r) {
+    return g.cursorX >= 0 && g.cursorY >= 0 &&
+           g.cursorX >= r.left && g.cursorX < r.right && g.cursorY >= r.top && g.cursorY < r.bottom;
 }
 
 void DrawSettings(HDC dc, const RECT& c) {
-    // Translucent glass plate behind the whole drawer so labels stay readable over bright scenes.
-    FillSolidRect(dc, c, kRadarWell);
+    // Plate appears only while the pointer is over this panel.
+    if (CursorInRect(c)) FillSolidRect(dc, c, kRadarWell);
     const RECT combat{c.left, c.top, c.right, c.top + S(COMBAT_H)};
     const RECT world{c.left, c.top + S(COMBAT_H), c.right, c.bottom};
     DrawCombatBlock(dc, combat);
@@ -649,60 +655,93 @@ void DrawTextShadowed(HDC dc, const std::wstring& text, RECT rc, HFONT font, COL
     DrawText1(dc, text, rc, font, color, flags);
 }
 
-void DrawRadar(HDC dc, const Layout& L) {
-    // Map background is left fully transparent; only text/icons are drawn.
-    RECT list = L.radar;
+void DrawListIcon(HDC dc, int cx, int cy, COLORREF col) {
+    const int len = S(9), thick = std::max(1, S(1)), gap = S(4);
+    for (int i = -1; i <= 1; ++i) {
+        const int y = cy + i * gap;
+        FillSolidRect(dc, RECT{cx - len / 2, y - thick / 2, cx + len / 2, y - thick / 2 + thick}, col);
+        FillSolidRect(dc, RECT{cx - len / 2 - S(3), y - S(1), cx - len / 2 - S(1), y + S(1)}, col);
+    }
+}
 
-    // Icon buttons overlaid on the map's top-right corner (neutral, no accent).
+void DrawSlidersIcon(HDC dc, int cx, int cy, COLORREF col) {
+    const int len = S(10), thick = std::max(1, S(1)), gap = S(4), knob = S(2);
+    const int knobDx[3] = {-2, 2, 0};
+    for (int i = -1; i <= 1; ++i) {
+        const int y = cy + i * gap;
+        FillSolidRect(dc, RECT{cx - len / 2, y - thick / 2, cx + len / 2, y - thick / 2 + thick}, col);
+        const int kx = cx + S(knobDx[i + 1]);
+        FillSolidRect(dc, RECT{kx - knob, y - knob, kx + knob, y + knob}, col);
+    }
+}
+
+void DrawCircleButtonFace(HDC dc, const RECT& rc, bool hover, bool active) {
+    const int cx = (rc.left + rc.right) / 2, cy = (rc.top + rc.bottom) / 2, r = S(RIM_BTN_R);
+    const COLORREF fill = hover ? RGB(0x3A, 0x38, 0x3A)
+                                : (active ? RGB(0x4A, 0x22, 0x14) : RGB(0x20, 0x1E, 0x20));
+    const COLORREF rim = hover ? RGB(0xFF, 0xFF, 0xFF)
+                               : (active ? kAccent : RGB(0xC8, 0xC4, 0xC4));
+    HPEN pen = CreatePen(PS_SOLID, std::max(1, S(1)), rim);
+    HBRUSH br = CreateSolidBrush(fill);
+    HGDIOBJ op = SelectObject(dc, pen), ob = SelectObject(dc, br);
+    Ellipse(dc, cx - r, cy - r, cx + r + 1, cy + r + 1);
+    SelectObject(dc, ob);
+    SelectObject(dc, op);
+    DeleteObject(pen);
+    DeleteObject(br);
+}
+
+void DrawMinimapUi(HDC dc, const Layout& L) {
+    const COLORREF iconCol = RGB(0xEC, 0xE8, 0xE8);
+    const COLORREF iconHover = RGB(0xFF, 0xFF, 0xFF);
+
+    // 5 o'clock: pin / unpin.
     {
-        const COLORREF iconCol = RGB(0xE8, 0xE5, 0xE5);
-        const COLORREF iconHover = RGB(0xFF, 0xFF, 0xFF);
-        const COLORREF iconShadow = RGB(0x22, 0x22, 0x22);
-        const int d = S(1);
-
-        const int ex = (L.expand.left + L.expand.right) / 2, ey = (L.expand.top + L.expand.bottom) / 2;
-        const bool expHov = IsHover(H_EXPAND, 0);
-        if (expHov) FillSolidRect(dc, L.expand, kCtlHover);
-        DrawExpandIcon(dc, ex + d, ey + d, g.expandSettings, iconShadow);
-        DrawExpandIcon(dc, ex, ey, g.expandSettings, expHov ? iconHover : iconCol);
-        AddHit(H_EXPAND, L.expand, 0, true);
-
-        const int px = (L.pin.left + L.pin.right) / 2, py = (L.pin.top + L.pin.bottom) / 2;
-        const bool pinHov = IsHover(H_PIN, 0);
-        if (pinHov) FillSolidRect(dc, L.pin, kCtlHover);
-        DrawPinIcon(dc, px + d, py + d, g.topmost, iconShadow);
-        DrawPinIcon(dc, px, py, g.topmost, pinHov ? iconHover : iconCol);
-        AddHit(H_PIN, L.pin, 0, true);
-
-        const int cx = (L.close.left + L.close.right) / 2, cy = (L.close.top + L.close.bottom) / 2;
-        const bool closeHov = IsHover(H_CLOSE, 0);
-        if (closeHov) FillSolidRect(dc, L.close, kCtlHover);
-        DrawCloseIcon(dc, cx + d, cy + d, iconShadow);
-        DrawCloseIcon(dc, cx, cy, closeHov ? iconHover : iconCol);
-        AddHit(H_CLOSE, L.close, 0, true);
+        const bool hov = IsHover(H_PIN, 0);
+        DrawCircleButtonFace(dc, L.pinBtn, hov, g.topmost);
+        const int cx = (L.pinBtn.left + L.pinBtn.right) / 2, cy = (L.pinBtn.top + L.pinBtn.bottom) / 2;
+        DrawPinIcon(dc, cx, cy, g.topmost, hov ? iconHover : iconCol);
+        AddHit(H_PIN, L.pinBtn, 0, true);
+    }
+    // 6 o'clock: shortcut message list panel.
+    {
+        const bool hov = IsHover(H_LIST, 0);
+        DrawCircleButtonFace(dc, L.listBtn, hov, g.showList);
+        const int cx = (L.listBtn.left + L.listBtn.right) / 2, cy = (L.listBtn.top + L.listBtn.bottom) / 2;
+        DrawListIcon(dc, cx, cy, hov ? iconHover : iconCol);
+        AddHit(H_LIST, L.listBtn, 0, true);
+    }
+    // 7 o'clock: settings panel.
+    {
+        const bool hov = IsHover(H_SETTINGS, 0);
+        DrawCircleButtonFace(dc, L.settingsBtn, hov, g.showSettings);
+        const int cx = (L.settingsBtn.left + L.settingsBtn.right) / 2, cy = (L.settingsBtn.top + L.settingsBtn.bottom) / 2;
+        DrawSlidersIcon(dc, cx, cy, hov ? iconHover : iconCol);
+        AddHit(H_SETTINGS, L.settingsBtn, 0, true);
+    }
+    // 8 o'clock: close.
+    {
+        const bool hov = IsHover(H_CLOSE, 0);
+        DrawCircleButtonFace(dc, L.closeBtn, hov, false);
+        const int cx = (L.closeBtn.left + L.closeBtn.right) / 2, cy = (L.closeBtn.top + L.closeBtn.bottom) / 2;
+        DrawCloseIcon(dc, cx, cy, hov ? iconHover : iconCol, S(4));
+        AddHit(H_CLOSE, L.closeBtn, 0, true);
     }
 
-    // Transient feedback / auto-update status sits inline in the top strip
-    // (left of the corner icons), so it never covers a row or adds height.
+    // Transient feedback / auto-update status floats over the top of the circle.
     const auto upd = slim::AutoUpdateGetStatus();
     const std::wstring& stripText = g.snap.lastActionMessage.empty() ? upd.message : g.snap.lastActionMessage;
     if (!stripText.empty()) {
-        RECT trc{list.left + S(8), list.top, L.expand.left - S(6), list.top + S(RADAR_STRIP_H)};
+        RECT trc{L.map.left + S(10), L.map.top + S(2), L.map.right - S(10), L.map.top + S(20)};
         const COLORREF col = g.snap.lastActionMessage.empty()
                                  ? (upd.isError ? kTextAlert : kAccent)
                                  : (g.snap.lastActionSuccess ? kAccentSage : kTextAlert);
-        DrawTextShadowed(dc, stripText, trc, g.fSmall, col, DT_LEFT | DT_END_ELLIPSIS);
+        DrawTextShadowed(dc, stripText, trc, g.fSmall, col, DT_CENTER | DT_END_ELLIPSIS);
     }
+}
 
-    if (g.cfg.radar) {
-        const RECT mapArea{list.left, list.top + S(RADAR_STRIP_H), list.right, list.bottom};
-        g.radarDisc = g.visualRadar.Paint(dc, mapArea, 0, g.snap, g.dpi, g.assets);
-        return;
-    }
-    g.radarDisc = {};
-
-    RECT inner{list.left + S(8), list.top + S(RADAR_STRIP_H), list.right - S(10), list.bottom};
-    RECT msgR{list.left, list.top + S(RADAR_STRIP_H), list.right, list.bottom};
+void DrawListPanel(HDC dc, const RECT& panel) {
+    if (CursorInRect(panel)) FillSolidRect(dc, panel, kRadarWell);
     const int rowH = S(RADAR_ROW_H);
     const int total = static_cast<int>(g.rows.size());
 
@@ -713,50 +752,47 @@ void DrawRadar(HDC dc, const Layout& L) {
         else if (!g.snap.realmWriteAllowed) msg = L"共享 / 联机模式 · 雷达不可用";
         else if (!g.snap.shortcuts) msg = L"雷达初始化中…";
         else msg = L"120 米内没有捷径";
-        DrawTextShadowed(dc, msg, msgR, g.fSmall, kCtlLabel, DT_CENTER);
-    } else {
-        const int saved = SaveDC(dc);
-        IntersectClipRect(dc, inner.left, inner.top, inner.right, inner.bottom);
-        const int rowW = inner.right - inner.left;
-        for (int i = 0; i < total; ++i) {
-            const auto& r = g.rows[static_cast<size_t>(i)];
-            const int ry = inner.top + i * rowH;
-            const RECT row{inner.left, ry, inner.right, ry + rowH};
-            wchar_t db[32]{};
-            swprintf(db, 32, L"%.1fm", static_cast<double>(r.dist));
-            DrawTextShadowed(dc, db, RECT{row.left, ry, row.left + S(44), ry + rowH}, g.fMono, kAccent, DT_LEFT);
-            DrawTextShadowed(dc, r.dir, RECT{row.left + S(46), ry, row.left + S(66), ry + rowH},
-                             g.fSmall, kCtlLabel, DT_LEFT);
-            DrawTextShadowed(dc, r.desc, RECT{row.left + S(68), ry, row.left + rowW - S(42), ry + rowH},
-                             g.fBody, kTextPrimary, DT_LEFT | DT_END_ELLIPSIS);
-            const wchar_t* state = r.state == 1 ? L"已开" : (r.state == 2 ? L"锁定" : L"未开");
-            const COLORREF scol = r.state == 1 ? kAccentSage : (r.state == 2 ? kTextAlert : kCtlLabel);
-            DrawTextShadowed(dc, state, RECT{row.right - S(38), ry, row.right, ry + rowH},
-                             g.fSmall, scol, DT_RIGHT);
-        }
-        RestoreDC(dc, saved);
+        DrawTextShadowed(dc, msg, panel, g.fSmall, kCtlLabel, DT_CENTER);
+        return;
     }
+
+    const RECT inner{panel.left + S(8), panel.top + S(12), panel.right - S(10), panel.bottom - S(4)};
+    const int saved = SaveDC(dc);
+    IntersectClipRect(dc, inner.left, inner.top, inner.right, inner.bottom);
+    const int rowW = inner.right - inner.left;
+    for (int i = 0; i < total; ++i) {
+        const auto& r = g.rows[static_cast<size_t>(i)];
+        const int ry = inner.top + i * rowH;
+        const RECT row{inner.left, ry, inner.right, ry + rowH};
+        wchar_t db[32]{};
+        swprintf(db, 32, L"%.1fm", static_cast<double>(r.dist));
+        DrawTextShadowed(dc, db, RECT{row.left, ry, row.left + S(44), ry + rowH}, g.fMono, kAccent, DT_LEFT);
+        DrawTextShadowed(dc, r.dir, RECT{row.left + S(46), ry, row.left + S(66), ry + rowH},
+                         g.fSmall, kCtlLabel, DT_LEFT);
+        DrawTextShadowed(dc, r.desc, RECT{row.left + S(68), ry, row.left + rowW - S(42), ry + rowH},
+                         g.fBody, kTextPrimary, DT_LEFT | DT_END_ELLIPSIS);
+        const wchar_t* state = r.state == 1 ? L"已开" : (r.state == 2 ? L"锁定" : L"未开");
+        const COLORREF scol = r.state == 1 ? kAccentSage : (r.state == 2 ? kTextAlert : kCtlLabel);
+        DrawTextShadowed(dc, state, RECT{row.right - S(38), ry, row.right, ry + rowH},
+                         g.fSmall, scol, DT_RIGHT);
+    }
+    RestoreDC(dc, saved);
 }
 
 // ------------------------------------------------------------------ paint
 void PaintAll(HDC dc, const RECT& cr) {
     g.hits.clear();
 
-    // Near-zero alpha everywhere keeps the whole frameless window hit-testable/draggable
-    // while the map area is visually fully transparent.
+    // Only the near-black base keeps the frameless window hit-testable/draggable
+    // (alpha ~1.6%). There is no rectangular plate behind the minimap.
     FillSolidRect(dc, cr, RGB(1, 1, 1));
     const Layout L = ComputeLayout();
 
-    // Radar fills the window; its top-right corner carries the icon buttons.
-    DrawRadar(dc, L);
-
-    // Single settings drawer, opened by the plus icon in the map corner.
-    if (g.expandSettings) DrawSettings(dc, L.content);
-
-    // Square 1px outline keeps the frameless popup readable over game scenes.
-    HBRUSH frame = CreateSolidBrush(RGB(0x2A, 0x28, 0x2A));
-    FrameRect(dc, &cr, frame);
-    DeleteObject(frame);
+    // Circular terrain minimap is the core.
+    g.radarDisc = g.visualRadar.Paint(dc, L.map, 0, g.snap, g.dpi, g.assets, true);
+    DrawMinimapUi(dc, L);
+    if (g.showList) DrawListPanel(dc, L.list);
+    if (g.showSettings) DrawSettings(dc, L.settings);
 }
 
 // ------------------------------------------------------------------ layered present
@@ -805,7 +841,7 @@ void Present() {
         if (disc.valid) {
             const int x = i % w, y = i / w;
             const int dx = x - disc.cx, dy = y - disc.cy;
-            if (dx * dx + dy * dy <= r2) a = 255; // radar disc stays opaque over the game
+            if (dx * dx + dy * dy <= r2) a = 255; // minimap disc stays opaque
         }
         p[3] = static_cast<unsigned char>(a);
     }
@@ -825,8 +861,8 @@ void Present() {
 }
 
 // ------------------------------------------------------------------ actions
-void ToggleSettings() {
-    g.expandSettings = !g.expandSettings;
+void TogglePanel(bool& flag) {
+    flag = !flag;
     g.hoverId = H_NONE;
     g.hoverArg = 0;
     g.hits.clear();
@@ -837,8 +873,11 @@ void ToggleSettings() {
 void Activate(int id, int arg) {
     if (!g.engine) return;
     const auto snap = g.engine->GetSnapshot();
-    if (id == H_EXPAND) {
-        ToggleSettings();
+    if (id == H_LIST) {
+        TogglePanel(g.showList);
+        return;
+    } else if (id == H_SETTINGS) {
+        TogglePanel(g.showSettings);
         return;
     } else if (id == H_PIN) {
         g.topmost = !g.topmost;
@@ -883,10 +922,6 @@ void Activate(int id, int arg) {
     } else if (id == H_RESTOCK) {
         if (snap.inWorld && snap.realmWriteAllowed)
             g.engine->RequestRestockAllVendors(snap.worldRevision);
-    } else if (id == H_RADAR) {
-        g.cfg.radar = !g.cfg.radar;
-        SaveConfig();
-        ResizeToContent();
     }
     InvalidateRect(g.hwnd, nullptr, FALSE);
 }
@@ -911,6 +946,32 @@ void RefreshHover(int x, int y) {
     if (newId != g.hoverId || newArg != g.hoverArg) {
         g.hoverId = newId;
         g.hoverArg = newArg;
+        InvalidateRect(g.hwnd, nullptr, FALSE);
+    }
+}
+
+// Hides the whole overlay while any in-game player menu (inventory, map, trade,
+// vendor, enchant, repair, crafting...) is open; restores it when closed.
+void SyncMenuVisibility() {
+    if (!g.hwnd) return;
+    const bool hide = g.snap.inWorld && g.snap.playerMenuOpen;
+    if (hide == g.menuHidden) return;
+    g.menuHidden = hide;
+    if (hide) {
+        g.mouseInside = false;
+        g.cursorX = g.cursorY = -1;
+        g.hoverId = H_NONE;
+        g.hoverArg = 0;
+        ShowWindow(g.hwnd, SW_HIDE);
+    } else {
+        ShowWindow(g.hwnd, SW_SHOWNA);
+        SetWindowPos(g.hwnd, g.topmost ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        POINT pt{};
+        RECT wr{};
+        if (GetCursorPos(&pt) && GetWindowRect(g.hwnd, &wr) && PtInRect(&wr, pt)) {
+            g.mouseInside = true;
+        }
         InvalidateRect(g.hwnd, nullptr, FALSE);
     }
 }
@@ -944,10 +1005,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         slim::AutoUpdateRequestCheck();
         if (wp == 1 && g.engine) {
             g.snap = g.engine->GetSnapshot();
+            SyncMenuVisibility();
             SendSlimMerits(g.snap);
             if (g.snap.shortcutsRevision != g.lastShortcutsRev) {
                 g.lastShortcutsRev = g.snap.shortcutsRevision;
-                if (RebuildRadarRows()) ResizeToContent();
+                if (RebuildRadarRows() && g.showList) ResizeToContent();
             }
             const ULONGLONG now = GetTickCount64();
             if (g.snap.inWorld && now - g.lastRadarRefreshMs >= 900) {
@@ -969,17 +1031,21 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 1;
     case WM_MOUSEMOVE: {
         const int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
+        g.mouseInside = true;
+        g.cursorX = x;
+        g.cursorY = y;
         RefreshHover(x, y);
+        InvalidateRect(hwnd, nullptr, FALSE); // panel plates follow cursor in/out
         TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
         TrackMouseEvent(&tme);
         return 0;
     }
     case WM_MOUSELEAVE:
-        if (g.hoverId != H_NONE) {
-            g.hoverId = H_NONE;
-            g.hoverArg = 0;
-            InvalidateRect(hwnd, nullptr, FALSE);
-        }
+        g.hoverId = H_NONE;
+        g.hoverArg = 0;
+        g.mouseInside = false;
+        g.cursorX = g.cursorY = -1;
+        InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     case WM_SETCURSOR: {
         if (LOWORD(lp) == HTCLIENT) {

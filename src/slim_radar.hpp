@@ -57,10 +57,11 @@ public:
         poseValid_ = false;
     }
 
-    // Paints an opaque circular terrain radar in the lower part of rect (below stripH).
-    // Returns the exact disc geometry so the layered window can keep it opaque.
+    // Paints the circular terrain radar. When showBackdrop is false (pointer not over
+    // the panel), terrain, backdrop and bezel are skipped so only markers, rings and
+    // the player arrow float transparently over the game.
     RadarDisc Paint(HDC dc, const RECT& rect, int stripH, const LiveSnapshot& snap,
-                    UINT dpi, trainer::AssetLoader& assets) {
+                    UINT dpi, trainer::AssetLoader& assets, bool showBackdrop) {
         using namespace trainer::theme;
         auto S = [dpi](int px) { return Scale(px, dpi); };
 
@@ -93,7 +94,7 @@ public:
         if (!bgDc_) return disc;
 
         bool mapped = false;
-        if (terrain) {
+        if (showBackdrop && terrain) {
             const float pxPerMeter = static_cast<float>(radius) / kRangeMeters;
             mapped = PaintTerrain(*terrain, cx - rect.left, cy - rect.top, radius,
                                   u, v, pxPerMeter, trench);
@@ -102,7 +103,9 @@ public:
                 EnsureBg(dc, w, h, dpi);
             }
         }
-        if (mapped) {
+        if (!showBackdrop) {
+            // Transparent at rest: leave the terrain area untouched.
+        } else if (mapped) {
             BitBlt(dc, rect.left, rect.top, w, h, bgDc_, 0, 0, SRCCOPY);
         } else {
             HRGN clip = CreateEllipticRgn(cx - radius, cy - radius, cx + radius + 1, cy + radius + 1);
@@ -168,14 +171,16 @@ public:
         // Player arrow in the center.
         if (poseValid_) DrawPlayerArrow(dc, cx, cy, S(11), yaw_);
 
-        // Crisp outer bezel (no fill).
-        HPEN bezel = CreatePen(PS_SOLID, std::max(1, S(1)), RGB(0xBE, 0xC8, 0xD0));
-        HGDIOBJ ob = SelectObject(dc, bezel);
-        HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-        Ellipse(dc, cx - radius, cy - radius, cx + radius + 1, cy + radius + 1);
-        SelectObject(dc, oldBrush);
-        SelectObject(dc, ob);
-        DeleteObject(bezel);
+        // Crisp outer bezel (no fill), only while the panel background is shown.
+        if (showBackdrop) {
+            HPEN bezel = CreatePen(PS_SOLID, std::max(1, S(1)), RGB(0xBE, 0xC8, 0xD0));
+            HGDIOBJ ob = SelectObject(dc, bezel);
+            HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+            Ellipse(dc, cx - radius, cy - radius, cx + radius + 1, cy + radius + 1);
+            SelectObject(dc, oldBrush);
+            SelectObject(dc, ob);
+            DeleteObject(bezel);
+        }
         return disc;
     }
 
