@@ -165,6 +165,9 @@ struct SlimConfig {
     int vendorIcon = 2;
     int npcIcon = 1;
     int questIcon = 0;
+    // Optional HTTPS update-manifest URL (jsDelivr / Gitee raw / etc.). Empty
+    // falls back to the GitHub Releases Atom feed.
+    std::wstring updateManifestUrl;
 };
 
 struct App {
@@ -233,6 +236,41 @@ int ReadInt(const std::wstring& text, const wchar_t* key, int fallback, int lo, 
     return static_cast<int>(v);
 }
 
+std::wstring ReadString(const std::wstring& text, const wchar_t* key) {
+    const std::wstring needle = std::wstring(L"\"") + key + L"\"";
+    const size_t pos = text.find(needle);
+    if (pos == std::wstring::npos) return {};
+    const size_t colon = text.find(L':', pos + needle.size());
+    if (colon == std::wstring::npos) return {};
+    size_t i = colon + 1;
+    while (i < text.size() && (text[i] == L' ' || text[i] == L'\t' || text[i] == L'\r' || text[i] == L'\n')) ++i;
+    if (i >= text.size() || text[i] != L'"') return {};
+    ++i;
+    std::wstring out;
+    while (i < text.size()) {
+        const wchar_t c = text[i++];
+        if (c == L'"') break;
+        if (c == L'\\' && i < text.size()) {
+            const wchar_t e = text[i++];
+            switch (e) {
+                case L'"': out.push_back(L'"'); break;
+                case L'\\': out.push_back(L'\\'); break;
+                case L'/': out.push_back(L'/'); break;
+                case L'n': out.push_back(L'\n'); break;
+                case L'r': out.push_back(L'\r'); break;
+                case L't': out.push_back(L'\t'); break;
+                default: out.push_back(e); break;
+            }
+        } else {
+            out.push_back(c);
+        }
+    }
+    while (!out.empty() && (out.back() == L' ' || out.back() == L'\t' || out.back() == L'\r' || out.back() == L'\n'))
+        out.pop_back();
+    if (out.size() > 1024) out.resize(1024);
+    return out;
+}
+
 void LoadConfig() {
     FILE* f = nullptr;
     if (_wfopen_s(&f, ConfigPath().c_str(), L"rb") != 0 || !f) return;
@@ -262,25 +300,59 @@ void LoadConfig() {
     g.cfg.vendorIcon = ReadInt(text, L"vendorIcon", 2, 0, 3);
     g.cfg.npcIcon = ReadInt(text, L"npcIcon", 1, 0, 3);
     g.cfg.questIcon = ReadInt(text, L"questIcon", 0, 0, 3);
+    g.cfg.updateManifestUrl = ReadString(text, L"updateManifestUrl");
+}
+
+std::string JsonEscapeUtf8(const std::wstring& s) {
+    std::string out;
+    if (s.empty()) return out;
+    const int n = WideCharToMultiByte(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()),
+                                      nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return out;
+    std::string utf8(static_cast<size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()),
+                        &utf8[0], n, nullptr, nullptr);
+    for (const unsigned char c : utf8) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char esc[8]{};
+                    std::snprintf(esc, sizeof(esc), "\\u%04x", static_cast<unsigned>(c));
+                    out += esc;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+                break;
+        }
+    }
+    return out;
 }
 
 void SaveConfig() {
-    char buf[1024];
-    const int n = std::snprintf(buf, sizeof(buf),
+    char head[1024];
+    const int n = std::snprintf(head, sizeof(head),
         "{\n  \"lockHp\": %d,\n  \"parry\": %d,\n  \"exp\": %d,\n  \"insight\": %d,\n  \"gather\": %d,\n"
         "  \"weatherPreset\": %d,\n  \"timePreset\": %d,\n  \"radar\": %d,\n"
         "  \"posX\": %d,\n  \"posY\": %d,\n"
         "  \"mmShortcuts\": %d,\n  \"mmVendor\": %d,\n  \"mmNpc\": %d,\n  \"mmQuest\": %d,\n  \"mmArea\": %d,\n"
-        "  \"vendorIcon\": %d,\n  \"npcIcon\": %d,\n  \"questIcon\": %d\n}\n",
+        "  \"vendorIcon\": %d,\n  \"npcIcon\": %d,\n  \"questIcon\": %d,\n  \"updateManifestUrl\": \"",
         g.cfg.lockHp ? 1 : 0, g.cfg.parry, g.cfg.exp, g.cfg.insight, g.cfg.gather,
         g.cfg.weatherPreset, g.cfg.timePreset, g.cfg.radar ? 1 : 0, g.cfg.posX, g.cfg.posY,
         g.cfg.mmShortcuts ? 1 : 0, g.cfg.mmVendor ? 1 : 0, g.cfg.mmNpc ? 1 : 0,
         g.cfg.mmQuest ? 1 : 0, g.cfg.mmArea ? 1 : 0,
         g.cfg.vendorIcon, g.cfg.npcIcon, g.cfg.questIcon);
     if (n <= 0) return;
+    std::string body(head, static_cast<size_t>(n));
+    body += JsonEscapeUtf8(g.cfg.updateManifestUrl);
+    body += "\"\n}\n";
     FILE* f = nullptr;
     if (_wfopen_s(&f, ConfigPath().c_str(), L"wb") != 0 || !f) return;
-    std::fwrite(buf, 1, static_cast<size_t>(n), f);
+    std::fwrite(body.data(), 1, body.size(), f);
     std::fclose(f);
 }
 
@@ -1677,7 +1749,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     UpdateWindow(hwnd);
     slim::diag::NotifyWindowReady(hwnd);
     g.launchHadPending = slim::diag::HasPendingReport();
-    slim::AutoUpdateStart(hwnd);
+    slim::AutoUpdateStart(hwnd, g.cfg.updateManifestUrl);
 
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {

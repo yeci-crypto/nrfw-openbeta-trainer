@@ -28,8 +28,10 @@ struct AutoUpdateStatus {
 };
 
 // Starts the background worker; performs the initial check immediately and then
-// every 30 minutes when RequestCheck() is called from the UI timer.
-void AutoUpdateStart(HWND ownerHwnd);
+// every 30 minutes when RequestCheck() is called from the UI timer. `manifestUrl`
+// is an optional user-supplied HTTPS update manifest (jsDelivr / Gitee / etc.);
+// when empty or unavailable the GitHub Releases Atom feed is used as fallback.
+void AutoUpdateStart(HWND ownerHwnd, const std::wstring& manifestUrl = L"");
 
 // Called from the 100 ms UI timer; triggers a check every 30 minutes.
 void AutoUpdateRequestCheck();

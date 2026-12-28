@@ -143,6 +143,30 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\test-session.ps1
 
 ---
 
+## 自动更新源
+
+程序启动时会检测 `slim-v*` 新版本，下载新 EXE 后校验 SHA-256，再替换并自动重启。
+
+默认读取 GitHub Releases 的 Atom 源与附件页，不占用 GitHub API 配额。如果网络访问 GitHub 不稳定，可以在 `%LOCALAPPDATA%\NRFWOpenBetaTrainer\slim_config.json` 中填写自己的清单地址：
+
+`"updateManifestUrl": "https://cdn.jsdelivr.net/gh/yeci-crypto/nrfw-openbeta-trainer@release/slim_update.json"`
+
+也可以换成 Gitee 的 raw 地址或其他 HTTPS 静态地址。清单为 JSON：
+
+```json
+{
+  "version": "0.4.9",
+  "downloadUrl": "https://example.com/NRFW_Slim_Trainer_v0.4.9.exe",
+  "sha256": "64位十六进制SHA256",
+  "size": 13396480,
+  "updatedAt": "2026-12-29T00:00:00Z"
+}
+```
+
+`size` 与 `updatedAt` 可省略，`sha256` 必填；下载后始终会重新计算 SHA-256，不匹配就拒绝更新。自定义清单不可用时自动回退到 GitHub Atom 源；两个源都失败才会提示自动更新检查失败，点击消息可在浏览器手动打开 Releases 页面。
+
+---
+
 ## 实现方式
 
 它是一个纯外部 Win32 程序：GDI 双缓冲绘制，使用 `WS_EX_LAYERED` 与 `UpdateLayeredWindow` 做逐像素透明；无边框，整窗可拖动。

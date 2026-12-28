@@ -10,6 +10,7 @@
 // See LICENSE and NOTICE in the repository root.
 // ============================================================================
 #include "slim_autoupdate.hpp"
+#include "slim_diag.hpp"
 
 #include <windows.h>
 #include <bcrypt.h>
@@ -32,10 +33,19 @@ namespace {
 
 constexpr const wchar_t* kApiUrl =
     L"https://api.github.com/repos/yeci-crypto/nrfw-openbeta-trainer/releases?per_page=15";
+constexpr const wchar_t* kAtomUrl =
+    L"https://github.com/yeci-crypto/nrfw-openbeta-trainer/releases.atom";
+constexpr const wchar_t* kExpandedAssetsBase =
+    L"https://github.com/yeci-crypto/nrfw-openbeta-trainer/releases/expanded_assets/";
+constexpr const wchar_t* kRepoDownloadBase =
+    L"https://github.com/yeci-crypto/nrfw-openbeta-trainer/releases/download/";
 constexpr const wchar_t* kUserAgent = L"NRFW-Slim-Updater/1.0";
 constexpr const wchar_t* kSlimAssetPrefix = L"NRFW_Slim_Trainer_v";
 constexpr std::string_view kSlimTagPrefix = "slim-v";
 constexpr size_t kMaxApiBytes = 1024u * 1024u;
+constexpr size_t kMaxManifestBytes = 256u * 1024u;
+constexpr size_t kMaxAtomBytes = 1024u * 1024u;
+constexpr size_t kMaxExpandedBytes = 2u * 1024u * 1024u;
 constexpr size_t kMaxAssetBytes = 64u * 1024u * 1024u;
 constexpr DWORD kCheckIntervalMs = 30u * 60u * 1000u;
 constexpr DWORD kStatusClearMs = 15000u;
@@ -49,6 +59,7 @@ std::atomic<bool> g_busy{false};
 std::atomic<bool> g_initialized{false};
 std::atomic<ULONGLONG> g_lastCheckMs{0};
 std::atomic<bool> g_lastCheckFailed{false};
+std::wstring g_manifestUrl;
 HWND g_ownerHwnd = nullptr;
 
 void SetStatus(AutoUpdatePhase phase, std::wstring message, bool isError = false) {
@@ -640,6 +651,281 @@ bool HttpGet(const std::wstring& url, const wchar_t* headers, size_t maxBytes,
     return ok;
 }
 
+// ------------------------------------------------- update manifest / Atom feed
+std::string TrimAscii(std::string s) {
+    size_t a = 0, b = s.size();
+    while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) --b;
+    return s.substr(a, b - a);
+}
+
+bool ParseVersionString(const std::string& raw, int ver[3]) {
+    std::string s = TrimAscii(raw);
+    const std::string lower = ToLowerAscii(s);
+    if (lower.rfind("slim-v", 0) == 0) s = s.substr(6);
+    else if (lower.rfind("slim-", 0) == 0) s = s.substr(5);
+    else if (!s.empty() && (s[0] == 'v' || s[0] == 'V')) s = s.substr(1);
+    return ParseSlimTag("slim-v" + s, ver);
+}
+
+std::string NormalizeSha256Hex(const std::string& raw) {
+    const std::string s = ToLowerAscii(TrimAscii(raw));
+    if (s.size() != 64) return {};
+    for (char c : s) {
+        if (!IsHex(c)) return {};
+    }
+    return s;
+}
+
+bool ParseManifestJson(const std::string& json, ReleaseInfo& out) {
+    Json j{json, 0};
+    j.SkipWs();
+    if (j.i >= j.s.size() || j.s[j.i] != '{') return false;
+    const size_t obj = j.i;
+
+    std::string verText;
+    if (!j.GetStringMember(obj, "version", verText)) {
+        if (!j.GetStringMember(obj, "tag", verText) &&
+            !j.GetStringMember(obj, "tag_name", verText)) {
+            return false;
+        }
+    }
+    int ver[3]{};
+    if (!ParseVersionString(verText, ver)) return false;
+
+    std::string shaRaw;
+    if (!j.GetStringMember(obj, "sha256", shaRaw) &&
+        !j.GetStringMember(obj, "sha_256", shaRaw)) {
+        return false;
+    }
+    const std::string sha = NormalizeSha256Hex(shaRaw);
+    if (sha.empty()) return false;
+
+    std::string urlText;
+    if (!j.GetStringMember(obj, "downloadUrl", urlText) &&
+        !j.GetStringMember(obj, "download_url", urlText) &&
+        !j.GetStringMember(obj, "url", urlText) &&
+        !j.GetStringMember(obj, "assetUrl", urlText) &&
+        !j.GetStringMember(obj, "asset_url", urlText)) {
+        return false;
+    }
+    const std::wstring downloadUrl = ToWideUtf8(urlText);
+    UrlParts parts{};
+    if (!ParseHttpsUrl(downloadUrl, parts)) return false;
+
+    uint64_t sizeBytes = 0;
+    if (!j.GetUIntMember(obj, "size", sizeBytes)) {
+        if (!j.GetUIntMember(obj, "sizeBytes", sizeBytes)) {
+            j.GetUIntMember(obj, "size_bytes", sizeBytes);
+        }
+    }
+    uint64_t updatedFt = 0;
+    std::string updatedText;
+    if (j.GetStringMember(obj, "updatedAt", updatedText) ||
+        j.GetStringMember(obj, "updated_at", updatedText) ||
+        j.GetStringMember(obj, "updated", updatedText)) {
+        ParseIsoUtcToFileTime(updatedText, updatedFt);
+    }
+
+    out = ReleaseInfo{};
+    out.version[0] = ver[0];
+    out.version[1] = ver[1];
+    out.version[2] = ver[2];
+    out.sha256 = sha;
+    out.downloadUrl = downloadUrl;
+    out.sizeBytes = sizeBytes;
+    out.assetUpdatedFt = updatedFt;
+    return true;
+}
+
+std::string DecodeXmlEntities(std::string s) {
+    struct Pair { const char* from; const char* to; };
+    static constexpr Pair kPairs[] = {
+        {"&amp;", "&"}, {"&quot;", "\""}, {"&lt;", "<"}, {"&gt;", ">"}, {"&#39;", "'"},
+    };
+    for (const auto& p : kPairs) {
+        size_t pos = 0;
+        const size_t fl = std::strlen(p.from), tl = std::strlen(p.to);
+        while ((pos = s.find(p.from, pos)) != std::string::npos) {
+            s.replace(pos, fl, p.to, tl);
+            pos += tl;
+        }
+    }
+    return s;
+}
+
+struct AtomReleaseEntry {
+    int version[3] = {0, 0, 0};
+    std::string updated;
+    bool valid = false;
+};
+
+bool ParseAtomRelease(const std::string& xml, AtomReleaseEntry& best) {
+    size_t pos = 0;
+    while ((pos = xml.find("<entry", pos)) != std::string::npos) {
+        const size_t openEnd = xml.find('>', pos);
+        const size_t close = xml.find("</entry>", openEnd == std::string::npos ? pos : openEnd);
+        if (openEnd == std::string::npos || close == std::string::npos) break;
+        const std::string entry = xml.substr(openEnd + 1, close - openEnd - 1);
+        pos = close + 8;
+
+        std::string tag;
+        const size_t tagPos = entry.find("/releases/tag/");
+        if (tagPos != std::string::npos) {
+            size_t begin = tagPos + 14;
+            size_t end = begin;
+            while (end < entry.size() && entry[end] != '"' && entry[end] != '<' &&
+                   entry[end] != '?' && entry[end] != '&' && entry[end] != '/') {
+                ++end;
+            }
+            tag = DecodeXmlEntities(entry.substr(begin, end - begin));
+        }
+        int ver[3]{};
+        if (tag.empty() || !ParseSlimTag(tag, ver)) continue;
+        if (best.valid && !IsHigherVersion(ver, best.version)) continue;
+
+        std::string updated;
+        const size_t upPos = entry.find("<updated>");
+        if (upPos != std::string::npos) {
+            const size_t vs = upPos + 9;
+            const size_t ve = entry.find("</updated>", vs);
+            if (ve != std::string::npos) updated = entry.substr(vs, ve - vs);
+        }
+        for (int k = 0; k < 3; ++k) best.version[k] = ver[k];
+        best.updated = updated;
+        best.valid = true;
+    }
+    return best.valid;
+}
+
+std::string FindSha256Near(const std::string& html, size_t from) {
+    const size_t end = std::min(html.size(), from + 16000);
+    const std::string_view view(html.data() + from, end - from);
+    const std::string lower = ToLowerAscii(std::string(view));
+    const size_t p = lower.find("sha256:");
+    if (p == std::string::npos) return {};
+    for (size_t i = p + 7; i < lower.size(); ++i) {
+        if (i + 64 > lower.size()) break;
+        if (!IsHex(lower[i])) continue;
+        if (i > p + 7 && IsHex(lower[i - 1])) continue;
+        bool allHex = true;
+        for (size_t j = 0; j < 64; ++j) {
+            if (!IsHex(lower[i + j])) { allHex = false; break; }
+        }
+        if (allHex) return lower.substr(i, 64);
+    }
+    return {};
+}
+
+bool ParseExpandedAssetsHtml(const std::string& html, const int ver[3], uint64_t fallbackUpdatedFt,
+                             ReleaseInfo& out) {
+    size_t pos = 0;
+    while ((pos = html.find("href=\"", pos)) != std::string::npos) {
+        const size_t hs = pos + 6;
+        const size_t he = html.find('"', hs);
+        if (he == std::string::npos) break;
+        const std::string href = DecodeXmlEntities(html.substr(hs, he - hs));
+        const size_t nextPos = he + 1;
+        pos = nextPos;
+        if (href.find("/releases/download/") == std::string::npos) continue;
+        const size_t slash = href.rfind('/');
+        if (slash == std::string::npos) continue;
+        const std::wstring wname = ToWideUtf8(href.substr(slash + 1));
+        if (wname.size() < 5 || !StartsWithIgnoreCase(wname, kSlimAssetPrefix) ||
+            ToLowerWide(wname.substr(wname.size() - 4)) != L".exe") {
+            continue;
+        }
+        const std::wstring whref = ToWideUtf8(href);
+        const std::wstring wurl = StartsWithIgnoreCase(whref, L"https://")
+            ? whref : (std::wstring(L"https://github.com") + whref);
+        if (!HasAllowedDownloadHost(wurl)) continue;
+
+        const std::string sha = FindSha256Near(html, he);
+        if (sha.empty()) continue;
+
+        uint64_t updatedFt = 0;
+        const size_t dt = html.find("datetime=\"", nextPos);
+        if (dt != std::string::npos && dt < nextPos + 12000) {
+            const size_t vs = dt + 10;
+            const size_t ve = html.find('"', vs);
+            if (ve != std::string::npos) {
+                ParseIsoUtcToFileTime(html.substr(vs, ve - vs), updatedFt);
+            }
+        }
+        if (updatedFt == 0) updatedFt = fallbackUpdatedFt;
+
+        out = ReleaseInfo{};
+        for (int k = 0; k < 3; ++k) out.version[k] = ver[k];
+        out.sha256 = sha;
+        out.downloadUrl = wurl;
+        out.assetUpdatedFt = updatedFt;
+        return true;
+    }
+    return false;
+}
+
+bool ResolveManifestUrl(const std::wstring& url, ReleaseInfo& out) {
+    UrlParts parts{};
+    if (url.empty() || !ParseHttpsUrl(url, parts)) {
+        slim::diag::Log(L"UPDATE", L"custom manifest URL is not a valid HTTPS URL");
+        return false;
+    }
+    std::string body;
+    if (!HttpGet(url, L"User-Agent: NRFW-Slim-Updater/1.0\r\nAccept: application/json\r\nCache-Control: no-cache\r\n",
+                 kMaxManifestBytes, &body, nullptr)) {
+        slim::diag::Log(L"UPDATE", L"custom manifest fetch failed: %ls", url.c_str());
+        return false;
+    }
+    if (!ParseManifestJson(body, out)) {
+        slim::diag::Log(L"UPDATE", L"custom manifest JSON invalid: %ls", url.c_str());
+        return false;
+    }
+    slim::diag::Log(L"UPDATE", L"custom manifest ok: v%d.%d.%d sha=%hs", out.version[0], out.version[1],
+                    out.version[2], out.sha256.c_str());
+    return true;
+}
+
+bool ResolveAtomRelease(ReleaseInfo& out) {
+    std::string xml;
+    if (!HttpGet(kAtomUrl, L"User-Agent: NRFW-Slim-Updater/1.0\r\nAccept: application/atom+xml\r\nCache-Control: no-cache\r\n",
+                 kMaxAtomBytes, &xml, nullptr)) {
+        slim::diag::Log(L"UPDATE", L"GitHub Atom feed fetch failed");
+        return false;
+    }
+    AtomReleaseEntry best{};
+    if (!ParseAtomRelease(xml, best)) {
+        slim::diag::Log(L"UPDATE", L"GitHub Atom feed has no slim-v* release");
+        return false;
+    }
+    const std::wstring tag = L"slim-v" + std::to_wstring(best.version[0]) + L"." +
+                             std::to_wstring(best.version[1]) + L"." +
+                             std::to_wstring(best.version[2]);
+    std::string html;
+    if (!HttpGet(std::wstring(kExpandedAssetsBase) + tag,
+                 L"User-Agent: NRFW-Slim-Updater/1.0\r\nAccept: text/html\r\nCache-Control: no-cache\r\n",
+                 kMaxExpandedBytes, &html, nullptr)) {
+        slim::diag::Log(L"UPDATE", L"release asset page fetch failed: %ls", tag.c_str());
+        return false;
+    }
+    uint64_t fallbackUpdatedFt = 0;
+    ParseIsoUtcToFileTime(best.updated, fallbackUpdatedFt);
+    if (!ParseExpandedAssetsHtml(html, best.version, fallbackUpdatedFt, out)) {
+        slim::diag::Log(L"UPDATE", L"release asset page has no valid slim EXE digest: %ls", tag.c_str());
+        return false;
+    }
+    slim::diag::Log(L"UPDATE", L"GitHub Atom release ok: v%d.%d.%d sha=%hs", out.version[0], out.version[1],
+                    out.version[2], out.sha256.c_str());
+    return true;
+}
+
+bool ResolveUpdateRelease(ReleaseInfo& out) {
+    if (!g_manifestUrl.empty() && ResolveManifestUrl(g_manifestUrl, out)) return true;
+    if (!g_manifestUrl.empty()) {
+        slim::diag::Log(L"UPDATE", L"falling back to GitHub Releases Atom feed");
+    }
+    return ResolveAtomRelease(out);
+}
+
 // ------------------------------------------------------- self replace + restart
 std::string WideToAnsi(const std::wstring& s) {
     const int n = WideCharToMultiByte(CP_ACP, 0, s.c_str(), -1, nullptr, 0, nullptr, nullptr);
@@ -739,20 +1025,10 @@ void RunUpdateCheck() {
     CleanupStaleTempFiles(exeDir);
 
     SetStatus(AutoUpdatePhase::Checking, L"检查更新中…");
-    std::string apiJson;
-    if (!HttpGet(kApiUrl,
-                 L"User-Agent: NRFW-Slim-Updater/1.0\r\nAccept: application/vnd.github+json\r\nCache-Control: no-cache\r\n",
-                 kMaxApiBytes, &apiJson, nullptr)) {
+    ReleaseInfo rel{};
+    if (!ResolveUpdateRelease(rel) || rel.sha256.size() != 64 || rel.downloadUrl.empty()) {
         g_lastCheckFailed.store(true);
         SetStatus(AutoUpdatePhase::Failed, L"更新检查失败", true);
-        return;
-    }
-
-    ReleaseInfo rel{};
-    if (!ParseReleases(apiJson, rel) || rel.sha256.size() != 64 || rel.downloadUrl.empty() ||
-        !HasAllowedDownloadHost(rel.downloadUrl)) {
-        g_lastCheckFailed.store(true);
-        SetStatus(AutoUpdatePhase::Failed, L"更新信息无效", true);
         return;
     }
 
@@ -764,6 +1040,8 @@ void RunUpdateCheck() {
     }
     if (localSha == rel.sha256) {
         g_lastCheckFailed.store(false);
+        slim::diag::Log(L"UPDATE", L"already up to date (v%d.%d.%d)", rel.version[0], rel.version[1],
+                        rel.version[2]);
         SetStatus(AutoUpdatePhase::Idle, {});
         return;
     }
@@ -771,6 +1049,8 @@ void RunUpdateCheck() {
     if (rel.assetUpdatedFt != 0 && localWrittenFt != 0 && localWrittenFt > rel.assetUpdatedFt) {
         // Newer local/dev build than the published attachment: keep running this build.
         g_lastCheckFailed.store(false);
+        slim::diag::Log(L"UPDATE", L"local build is newer than v%d.%d.%d, skipping update", rel.version[0],
+                        rel.version[1], rel.version[2]);
         SetStatus(AutoUpdatePhase::Idle, {});
         return;
     }
@@ -797,6 +1077,7 @@ void RunUpdateCheck() {
     if (!downloaded) {
         DeleteFileW(newPath.c_str());
         g_lastCheckFailed.store(true);
+        slim::diag::Log(L"UPDATE", L"download failed: %ls", rel.downloadUrl.c_str());
         SetStatus(AutoUpdatePhase::Failed, L"下载更新失败", true);
         return;
     }
@@ -816,6 +1097,7 @@ void RunUpdateCheck() {
     if (!ComputeFileSha256(newPath, newSha) || newSha != rel.sha256) {
         DeleteFileW(newPath.c_str());
         g_lastCheckFailed.store(true);
+        slim::diag::Log(L"UPDATE", L"downloaded SHA-256 mismatch, update rejected");
         SetStatus(AutoUpdatePhase::Failed, L"更新文件哈希不匹配", true);
         return;
     }
@@ -851,8 +1133,9 @@ void EnsureWorker() {
 
 } // namespace
 
-void AutoUpdateStart(HWND ownerHwnd) {
+void AutoUpdateStart(HWND ownerHwnd, const std::wstring& manifestUrl) {
     g_ownerHwnd = ownerHwnd;
+    g_manifestUrl = manifestUrl;
     bool expected = false;
     if (!g_initialized.compare_exchange_strong(expected, true)) return;
     EnsureWorker();
