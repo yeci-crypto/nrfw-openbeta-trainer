@@ -404,7 +404,46 @@ struct ReleaseInfo {
     std::string sha256;
     std::wstring downloadUrl;
     uint64_t sizeBytes = 0;
+    uint64_t assetUpdatedFt = 0; // GitHub asset updated_at as FILETIME
 };
+
+// Local development builds are written after the currently published asset; never
+// replace a newer local build with an older Release attachment (avoids self-exit loops).
+bool ParseIsoUtcToFileTime(const std::string& s, uint64_t& out) {
+    if (s.size() < 19) return false;
+    auto digits = [&s](size_t pos, size_t len) -> int {
+        if (pos + len > s.size()) return -1;
+        int v = 0;
+        for (size_t i = 0; i < len; ++i) {
+            const unsigned char c = static_cast<unsigned char>(s[pos + i]);
+            if (c < '0' || c > '9') return -1;
+            v = v * 10 + (c - '0');
+        }
+        return v;
+    };
+    SYSTEMTIME st{};
+    st.wYear = static_cast<WORD>(digits(0, 4));
+    st.wMonth = static_cast<WORD>(digits(5, 2));
+    st.wDay = static_cast<WORD>(digits(8, 2));
+    st.wHour = static_cast<WORD>(digits(11, 2));
+    st.wMinute = static_cast<WORD>(digits(14, 2));
+    st.wSecond = static_cast<WORD>(digits(17, 2));
+    if (st.wYear < 2000 || st.wMonth < 1 || st.wMonth > 12 || st.wDay < 1 || st.wDay > 31 ||
+        st.wHour > 23 || st.wMinute > 59 || st.wSecond > 60) {
+        return false;
+    }
+    FILETIME ft{};
+    if (!SystemTimeToFileTime(&st, &ft)) return false;
+    out = (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+    return out != 0;
+}
+
+uint64_t GetFileWriteTimeFt(const std::wstring& path) {
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data)) return 0;
+    return (static_cast<uint64_t>(data.ftLastWriteTime.dwHighDateTime) << 32) |
+           data.ftLastWriteTime.dwLowDateTime;
+}
 
 bool HasAllowedDownloadHost(const std::wstring& url) {
     constexpr const wchar_t* kAllowed[] = {
@@ -473,6 +512,7 @@ bool ParseReleases(const std::string& json, ReleaseInfo& best) {
 
         std::wstring url;
         uint64_t sizeBytes = 0;
+        uint64_t updatedFt = 0;
         Json arr{j.s, assetsPos};
         ++arr.i;
         for (;;) {
@@ -495,6 +535,10 @@ bool ParseReleases(const std::string& json, ReleaseInfo& best) {
             std::wstring wurl = ToWideUtf8(rawUrl);
             if (!HasAllowedDownloadHost(wurl)) continue;
             arr.GetUIntMember(aStart, "size", sizeBytes);
+            std::string updatedAt;
+            if (arr.GetStringMember(aStart, "updated_at", updatedAt)) {
+                ParseIsoUtcToFileTime(updatedAt, updatedFt);
+            }
             url = std::move(wurl);
             break;
         }
@@ -505,6 +549,7 @@ bool ParseReleases(const std::string& json, ReleaseInfo& best) {
         best.sha256 = sha;
         best.downloadUrl = std::move(url);
         best.sizeBytes = sizeBytes;
+        best.assetUpdatedFt = updatedFt;
         found = true;
     }
     return found;
@@ -698,6 +743,12 @@ void RunUpdateCheck() {
         return;
     }
     if (localSha == rel.sha256) {
+        SetStatus(AutoUpdatePhase::Idle, {});
+        return;
+    }
+    const uint64_t localWrittenFt = GetFileWriteTimeFt(exePath);
+    if (rel.assetUpdatedFt != 0 && localWrittenFt != 0 && localWrittenFt > rel.assetUpdatedFt) {
+        // Newer local/dev build than the published attachment: keep running this build.
         SetStatus(AutoUpdatePhase::Idle, {});
         return;
     }
