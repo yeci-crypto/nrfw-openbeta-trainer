@@ -9,10 +9,11 @@
 // (manually or via automated/AI tools) is strictly prohibited.
 // See LICENSE and NOTICE in the repository root.
 // ============================================================================
-// Slim build resource script: icon, manifest, version info, attribution only.
-// The full trainer's LAN web companion and icon asset packs are not bundled.
+// Slim build resource script: icon, manifest, version info, embedded official
+// map/icon asset pack (for the optional visual terrain radar). No LAN web assets.
 1 24 "app.manifest"
 101 ICON "app.ico"
+201 RCDATA "nrfw_assets.pak"
 
 1 VERSIONINFO
 FILEVERSION     0,4,6,0

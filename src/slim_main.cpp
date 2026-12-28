@@ -15,8 +15,10 @@
 #error "slim_main.cpp is only built with -DNRFW_SLIM_BUILD"
 #endif
 
+#include "asset_manifest.hpp"
 #include "slim_autoupdate.hpp"
 #include "slim_config.hpp"
+#include "slim_radar.hpp"
 #include "theme.hpp"
 #include "trainer_api.hpp"
 
@@ -40,8 +42,9 @@ constexpr int WIN_W = 300;
 constexpr int RADAR_ROWS = 6;                 // default placeholder row count when no shortcuts
 constexpr int RADAR_ROW_H = 21;
 constexpr int RADAR_STRIP_H = 20; // short strip for the small corner icon buttons
+constexpr int RADAR_MAP_H = 268;  // terrain radar area below the strip
 constexpr int COMBAT_H = 152;
-constexpr int WORLD_H = 134;
+constexpr int WORLD_H = 168;
 constexpr int CONTENT_H = COMBAT_H + WORLD_H;
 constexpr int kNoPos = -100000;
 constexpr int kTimePresetCount = 5;
@@ -92,6 +95,7 @@ enum HitId : int {
     H_WEATHER,
     H_TIME,
     H_RESTOCK,
+    H_RADAR,
 };
 
 struct Hit {
@@ -116,6 +120,7 @@ struct SlimConfig {
     int gather = 0;
     int weatherPreset = 0;
     int timePreset = 0;
+    bool radar = false;
     int posX = kNoPos;
     int posY = kNoPos;
 };
@@ -129,6 +134,9 @@ struct App {
     HFONT fMono = nullptr;
 
     std::unique_ptr<TrainerEngine> engine;
+    trainer::AssetLoader assets;
+    nrfw::slim::SlimRadar visualRadar;
+    nrfw::slim::RadarDisc radarDisc;
     SlimConfig cfg;
     LiveSnapshot snap;
     bool topmost = true;
@@ -192,6 +200,7 @@ void LoadConfig() {
     g.cfg.weatherPreset = ReadInt(text, L"weatherPreset", 0, 0, static_cast<int>(std::size(kWeatherPresets)) - 1);
     if (!IsWeatherChoicePreset(g.cfg.weatherPreset)) g.cfg.weatherPreset = 0;
     g.cfg.timePreset = ReadInt(text, L"timePreset", 0, 0, kTimePresetCount - 1);
+    g.cfg.radar = ReadInt(text, L"radar", 0, 0, 1) != 0;
     g.cfg.posX = ReadInt(text, L"posX", kNoPos, -32000, 32000);
     g.cfg.posY = ReadInt(text, L"posY", kNoPos, -32000, 32000);
 }
@@ -200,9 +209,10 @@ void SaveConfig() {
     char buf[640];
     const int n = std::snprintf(buf, sizeof(buf),
         "{\n  \"lockHp\": %d,\n  \"parry\": %d,\n  \"exp\": %d,\n  \"insight\": %d,\n  \"gather\": %d,\n"
-        "  \"weatherPreset\": %d,\n  \"timePreset\": %d,\n  \"posX\": %d,\n  \"posY\": %d\n}\n",
+        "  \"weatherPreset\": %d,\n  \"timePreset\": %d,\n  \"radar\": %d,\n"
+        "  \"posX\": %d,\n  \"posY\": %d\n}\n",
         g.cfg.lockHp ? 1 : 0, g.cfg.parry, g.cfg.exp, g.cfg.insight, g.cfg.gather,
-        g.cfg.weatherPreset, g.cfg.timePreset, g.cfg.posX, g.cfg.posY);
+        g.cfg.weatherPreset, g.cfg.timePreset, g.cfg.radar ? 1 : 0, g.cfg.posX, g.cfg.posY);
     if (n <= 0) return;
     FILE* f = nullptr;
     if (_wfopen_s(&f, ConfigPath().c_str(), L"wb") != 0 || !f) return;
@@ -350,7 +360,9 @@ int RadarRowsShown() {
 
 Layout ComputeLayout() {
     Layout L{};
-    const int radarH = RADAR_STRIP_H + RadarRowsShown() * RADAR_ROW_H;
+    const int radarH = g.cfg.radar
+        ? (RADAR_STRIP_H + RADAR_MAP_H)
+        : (RADAR_STRIP_H + RadarRowsShown() * RADAR_ROW_H);
     L.radar = Sc(0, 0, WIN_W, radarH);
 
     // Three small icon buttons live inside the map's top-right corner.
@@ -602,6 +614,17 @@ void DrawWorldBlock(HDC dc, const RECT& c) {
         FillSolidRect(dc, btn, fill);
         DrawText1(dc, L"立即补货 · 芬利与全部商人", btn, g.fSmall, tc, DT_CENTER);
         AddHit(H_RESTOCK, btn, 0, restockOk);
+        y += S(26) + S(6);
+    }
+
+    // Visual terrain radar switch (replaces the transparent text list when on).
+    {
+        RECT row{left, y, right, y + S(28)};
+        DrawText1(dc, L"可视化雷达", RECT{left + S(4), row.top, right - S(48), row.bottom},
+                  g.fBody, kCtlLabel, DT_LEFT);
+        RECT swrc{right - S(36), row.top + S(4), right, row.top + S(24)};
+        DrawSwitch(dc, swrc, g.cfg.radar, true);
+        AddHit(H_RADAR, row, 0, true);
     }
 }
 
@@ -670,6 +693,13 @@ void DrawRadar(HDC dc, const Layout& L) {
                                  : (g.snap.lastActionSuccess ? kAccentSage : kTextAlert);
         DrawTextShadowed(dc, stripText, trc, g.fSmall, col, DT_LEFT | DT_END_ELLIPSIS);
     }
+
+    if (g.cfg.radar) {
+        const RECT mapArea{list.left, list.top + S(RADAR_STRIP_H), list.right, list.bottom};
+        g.radarDisc = g.visualRadar.Paint(dc, mapArea, 0, g.snap, g.dpi, g.assets);
+        return;
+    }
+    g.radarDisc = {};
 
     RECT inner{list.left + S(8), list.top + S(RADAR_STRIP_H), list.right - S(10), list.bottom};
     RECT msgR{list.left, list.top + S(RADAR_STRIP_H), list.right, list.bottom};
@@ -763,6 +793,8 @@ void Present() {
 
     unsigned char* px = static_cast<unsigned char*>(bits);
     const int count = w * h;
+    const auto disc = g.radarDisc;
+    const int r2 = disc.radius * disc.radius;
     for (int i = 0; i < count; ++i) {
         unsigned char* p = px + static_cast<size_t>(i) * 4;
         int m = p[0];
@@ -770,6 +802,11 @@ void Present() {
         if (p[2] > m) m = p[2];
         int a = m * 4; // nearly-black base ~1.6%, map transparent, plates ~30-56%, any text/mark opaque
         if (a > 255) a = 255;
+        if (disc.valid) {
+            const int x = i % w, y = i / w;
+            const int dx = x - disc.cx, dy = y - disc.cy;
+            if (dx * dx + dy * dy <= r2) a = 255; // radar disc stays opaque over the game
+        }
         p[3] = static_cast<unsigned char>(a);
     }
 
@@ -846,6 +883,10 @@ void Activate(int id, int arg) {
     } else if (id == H_RESTOCK) {
         if (snap.inWorld && snap.realmWriteAllowed)
             g.engine->RequestRestockAllVendors(snap.worldRevision);
+    } else if (id == H_RADAR) {
+        g.cfg.radar = !g.cfg.radar;
+        SaveConfig();
+        ResizeToContent();
     }
     InvalidateRect(g.hwnd, nullptr, FALSE);
 }
@@ -1021,6 +1062,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
                                 nullptr, nullptr, hInst, nullptr);
     if (!hwnd) return 1;
 
+    g.assets.Initialize(hInst, nrfw::kAssetPakResourceId);
     g.engine = std::make_unique<TrainerEngine>();
     g.engine->SetEnglishUi(false);
     if (!g.engine->Start(reinterpret_cast<uintptr_t>(hwnd))) {
@@ -1041,6 +1083,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
         DispatchMessageW(&msg);
     }
     g.engine.reset();
+    g.visualRadar.Invalidate();
+    g.assets.Shutdown();
     DestroyFonts();
     return 0;
 }

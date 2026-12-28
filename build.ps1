@@ -278,6 +278,8 @@ if ($Slim) {
     $Sources = @(
         (Join-Path $SrcDir "il2cpp_resolver.cpp"),
         (Join-Path $SrcDir "memory_engine.cpp"),
+        (Join-Path $SrcDir "asset_loader.cpp"),
+        (Join-Path $SrcDir "asset_manifest.cpp"),
         (Join-Path $SrcDir "toggle_update.S"),
         (Join-Path $SrcDir "shortcut_check.S"),
         (Join-Path $SrcDir "item_catalog.cpp"),

@@ -1,0 +1,327 @@
+// ============================================================================
+// Copyright (c) 2026 MoonKnight (Venompool888 / venompool). All Rights Reserved.
+// NON-COMMERCIAL ATTRIBUTION LICENSE - 100% FREE / NOT FOR SALE.
+// Slim personal build (NRFW_SLIM_BUILD): compact circular terrain radar using the
+// official embedded Isola Sacra / Black Trench maps and the same active-map
+// projection as ui_radar_widget.hpp, with high-contrast cool-tone shortcut
+// markers designed for the warm yellow/grey/black terrain palette.
+// ============================================================================
+#pragma once
+
+#include "active_map.hpp"
+#include "asset_loader.hpp"
+#include "asset_manifest.hpp"
+#include "finley_catalog.hpp"
+#include "theme.hpp"
+#include "trainer_api.hpp"
+
+#include <windows.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+
+namespace nrfw::slim {
+
+// Marker palette: cool cyan/green/blue against the warm yellow-black-grey map.
+constexpr COLORREF kSlimMarkerClosed = RGB(0x2E, 0xD8, 0xFF); // bright cyan - closed shortcut
+constexpr COLORREF kSlimMarkerOpen   = RGB(0x52, 0xF2, 0x9B); // bright mint - open shortcut
+constexpr COLORREF kSlimMarkerReuse  = RGB(0x78, 0xD4, 0xFF); // sky blue - reusable open shortcut
+constexpr COLORREF kSlimMarkerLocked = RGB(0xB8, 0xC6, 0xD4); // cool silver - disabled/locked
+constexpr COLORREF kSlimMarkerRim    = RGB(0x0A, 0x0C, 0x10); // dark rim for separation
+constexpr COLORREF kSlimMarkerCore   = RGB(0xFF, 0xFF, 0xFF); // white core for closed diamond
+constexpr COLORREF kSlimPlayerArrow  = RGB(0xFF, 0x5A, 0x1F); // accent orange-red player arrow
+constexpr COLORREF kSlimMapBackdrop  = RGB(0x12, 0x11, 0x10);
+constexpr COLORREF kSlimRingColor    = RGB(0xE6, 0xEF, 0xF5);
+
+struct RadarDisc {
+    int cx = 0;
+    int cy = 0;
+    int radius = 0;
+    bool valid = false;
+};
+
+class SlimRadar {
+public:
+    ~SlimRadar() { Invalidate(); }
+
+    void Invalidate() {
+        if (bgDc_ && bgOld_) { SelectObject(bgDc_, bgOld_); bgOld_ = nullptr; }
+        if (bgBmp_) { DeleteObject(bgBmp_); bgBmp_ = nullptr; }
+        if (bgDc_) { DeleteDC(bgDc_); bgDc_ = nullptr; }
+        if (mapSrcDc_) { DeleteDC(mapSrcDc_); mapSrcDc_ = nullptr; }
+        bgW_ = bgH_ = 0;
+        bgDpi_ = 0;
+        bgValid_ = false;
+        mapCached_ = false;
+        poseValid_ = false;
+    }
+
+    // Paints an opaque circular terrain radar in the lower part of rect (below stripH).
+    // Returns the exact disc geometry so the layered window can keep it opaque.
+    RadarDisc Paint(HDC dc, const RECT& rect, int stripH, const LiveSnapshot& snap,
+                    UINT dpi, trainer::AssetLoader& assets) {
+        using namespace trainer::theme;
+        auto S = [dpi](int px) { return Scale(px, dpi); };
+
+        RadarDisc disc{};
+        const int areaTop = rect.top + S(stripH);
+        const int areaH = rect.bottom - areaTop;
+        if (areaH < S(120) || rect.right - rect.left < S(120)) return disc;
+
+        const int cx = (rect.left + rect.right) / 2;
+        const int cy = areaTop + areaH / 2;
+        const int radius = std::min<int>((rect.right - rect.left) / 2 - S(14), areaH / 2 - S(14));
+        if (radius < S(48)) return disc;
+        disc = {cx, cy, radius, true};
+
+        UpdatePose(snap);
+        const bool trench = poseValid_ && nrfw::InBlackTrench(poseX_, poseZ_);
+        float u = 0, v = 0;
+        nrfw::ProjectActiveMap(trench, poseX_, poseZ_, u, v);
+        const bool onMap = poseValid_ && nrfw::IsMapUvOnSurface(u, v);
+        const auto* terrain = (assets.IsLoaded() && onMap)
+            ? assets.GetSprite(nrfw::GetUiSpriteAssetIndex(
+                  trench ? nrfw::UiSprite::MapBlackTrench : nrfw::UiSprite::MapIsolaSacra), true)
+            : nullptr;
+
+        const int w = rect.right - rect.left, h = rect.bottom - rect.top;
+        if (!bgValid_ || bgW_ != w || bgH_ != h || bgDpi_ != dpi) {
+            mapCached_ = false;
+            EnsureBg(dc, w, h, dpi);
+        }
+        if (!bgDc_) return disc;
+
+        bool mapped = false;
+        if (terrain) {
+            const float pxPerMeter = static_cast<float>(radius) / kRangeMeters;
+            mapped = PaintTerrain(*terrain, cx - rect.left, cy - rect.top, radius,
+                                  u, v, pxPerMeter, trench);
+            if (!mapped) {
+                mapCached_ = false;
+                EnsureBg(dc, w, h, dpi);
+            }
+        }
+        if (mapped) {
+            BitBlt(dc, rect.left, rect.top, w, h, bgDc_, 0, 0, SRCCOPY);
+        } else {
+            HRGN clip = CreateEllipticRgn(cx - radius, cy - radius, cx + radius + 1, cy + radius + 1);
+            if (clip) {
+                const int saved = SaveDC(dc);
+                if (saved && SelectClipRgn(dc, clip) != ERROR) {
+                    FillSolidRect(dc, RECT{cx - radius, cy - radius, cx + radius + 1, cy + radius + 1}, kSlimMapBackdrop);
+                }
+                DeleteObject(clip);
+                if (saved) RestoreDC(dc, saved);
+            }
+        }
+
+        // Distance rings and crosshair, clipped to the disc.
+        {
+            HRGN clip = CreateEllipticRgn(cx - radius, cy - radius, cx + radius + 1, cy + radius + 1);
+            if (clip) {
+                const int saved = SaveDC(dc);
+                if (saved && SelectClipRgn(dc, clip) != ERROR) {
+                    const float fracs[3] = {1.0f / 3.0f, 2.0f / 3.0f, 1.0f};
+                    for (int i = 0; i < 3; ++i) {
+                        DrawAlphaRing(dc, cx, cy, static_cast<float>(radius) * fracs[i],
+                                      (i == 2) ? 1.6f : 1.0f, kSlimRingColor, (i == 2) ? 165 : 70);
+                    }
+                    HPEN pen = CreatePen(PS_SOLID, 1, RGB(0x64, 0x70, 0x7A));
+                    HGDIOBJ op = SelectObject(dc, pen);
+                    MoveToEx(dc, cx - radius, cy, nullptr); LineTo(dc, cx + radius, cy);
+                    MoveToEx(dc, cx, cy - radius, nullptr); LineTo(dc, cx, cy + radius);
+                    SelectObject(dc, op);
+                    DeleteObject(pen);
+                }
+                DeleteObject(clip);
+                if (saved) RestoreDC(dc, saved);
+            }
+        }
+
+
+        // High-contrast shortcut markers.
+        const float pxPerMeter = static_cast<float>(radius) / kRangeMeters;
+        if (snap.inWorld && snap.shortcuts && poseValid_) {
+            for (const auto& sc : *snap.shortcuts) {
+                if (!std::isfinite(sc.distance) || sc.distance > kRangeMeters) continue;
+                const bool absolute = (sc.x != 0.0f || sc.z != 0.0f);
+                const float dx = absolute ? sc.x - poseX_ : sc.dx;
+                const float dz = absolute ? sc.z - poseZ_ : sc.dz;
+                const float horiz = std::hypot(dx, dz);
+                if (!std::isfinite(horiz)) continue;
+                const float scale = horiz > 0.0f ? std::min(pxPerMeter, (radius - S(7)) / horiz) : pxPerMeter;
+                const int px = cx + std::lround(dx * scale);
+                const int py = cy - std::lround(dz * scale);
+                if ((px - cx) * (px - cx) + (py - cy) * (py - cy) >= radius * radius) continue;
+
+                COLORREF col = kSlimMarkerClosed;
+                if (sc.isDisabled) col = kSlimMarkerLocked;
+                else if (sc.isOpen && sc.isReusable) col = kSlimMarkerReuse;
+                else if (sc.isOpen) col = kSlimMarkerOpen;
+
+                DrawMarker(dc, px, py, S(sc.isOpen ? 6 : 7), sc.isOpen, col);
+            }
+        }
+
+
+        // Player arrow in the center.
+        if (poseValid_) DrawPlayerArrow(dc, cx, cy, S(11), yaw_);
+
+        // Crisp outer bezel (no fill).
+        HPEN bezel = CreatePen(PS_SOLID, std::max(1, S(1)), RGB(0xBE, 0xC8, 0xD0));
+        HGDIOBJ ob = SelectObject(dc, bezel);
+        HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+        Ellipse(dc, cx - radius, cy - radius, cx + radius + 1, cy + radius + 1);
+        SelectObject(dc, oldBrush);
+        SelectObject(dc, ob);
+        DeleteObject(bezel);
+        return disc;
+    }
+
+private:
+    static constexpr float kRangeMeters = 120.0f;
+
+    void UpdatePose(const LiveSnapshot& snap) {
+        const float x = snap.heroPosX, z = snap.heroPosZ;
+        if (!snap.inWorld || !snap.heroPosValid ||
+            !std::isfinite(x) || !std::isfinite(z)) {
+            poseValid_ = false;
+            return;
+        }
+        const bool reset = !poseValid_ || poseWorld_ != snap.worldRevision;
+        if (reset) {
+            poseX_ = x;
+            poseZ_ = z;
+            yaw_ = snap.heroYawValid && std::isfinite(snap.heroYaw) ? snap.heroYaw : 0.0f;
+        } else {
+            poseX_ += (x - poseX_) * 0.35f;
+            poseZ_ += (z - poseZ_) * 0.35f;
+            if (snap.heroYawValid && std::isfinite(snap.heroYaw)) {
+                constexpr float turn = 6.28318530718f;
+                yaw_ = std::remainder(yaw_ + std::remainder(snap.heroYaw - yaw_, turn) * 0.35f, turn);
+            }
+        }
+        poseWorld_ = snap.worldRevision;
+        poseValid_ = true;
+    }
+
+    bool EnsureBg(HDC refHdc, int w, int h, UINT dpi) {
+        if (w <= 0 || h <= 0) return false;
+        mapCached_ = false;
+        if (!bgDc_ || !bgBmp_ || bgW_ != w || bgH_ != h) {
+            if (bgDc_ && bgOld_) { SelectObject(bgDc_, bgOld_); bgOld_ = nullptr; }
+            if (bgBmp_) { DeleteObject(bgBmp_); bgBmp_ = nullptr; }
+            if (bgDc_) { DeleteDC(bgDc_); bgDc_ = nullptr; }
+            bgDc_ = CreateCompatibleDC(refHdc);
+            bgBmp_ = bgDc_ ? CreateCompatibleBitmap(refHdc, w, h) : nullptr;
+            if (!bgDc_ || !bgBmp_) {
+                Invalidate();
+                return false;
+            }
+            bgOld_ = SelectObject(bgDc_, bgBmp_);
+            bgW_ = w; bgH_ = h;
+        }
+        bgDpi_ = dpi;
+        bgValid_ = true;
+        trainer::theme::FillSolidRect(bgDc_, RECT{0, 0, w, h}, kSlimMapBackdrop);
+        return true;
+    }
+
+    bool PaintTerrain(const trainer::DecodedSprite& map, int cx, int cy, int radius,
+                      float u, float v, float pxPerMeter, bool trench) {
+        using namespace trainer::theme;
+        const float side = pxPerMeter / (trench ? nrfw::kTrenchScale : nrfw::kIsolaMapScale);
+        const int left = cx - std::lround(u * side), top = cy - std::lround(v * side);
+        if (mapCached_ && mapWasTrench_ == trench && mapLeft_ == left &&
+            mapTop_ == top && std::fabs(mapSide_ - side) < 0.01f) return true;
+        if (!mapSrcDc_) mapSrcDc_ = CreateCompatibleDC(bgDc_);
+        if (!mapSrcDc_) return false;
+
+        const int r = radius - 1;
+        const RECT disc{cx - r, cy - r, cx + r + 1, cy + r + 1};
+        const float sx = side / map.width, sy = side / map.height;
+        const int x0 = std::max(0, static_cast<int>(std::floor((disc.left - left) / sx)));
+        const int y0 = std::max(0, static_cast<int>(std::floor((disc.top - top) / sy)));
+        const int x1 = std::min(map.width, static_cast<int>(std::ceil((disc.right - left) / sx)));
+        const int y1 = std::min(map.height, static_cast<int>(std::ceil((disc.bottom - top) / sy)));
+        if (x1 <= x0 || y1 <= y0) return false;
+        const int dx = left + std::lround(x0 * sx), dy = top + std::lround(y0 * sy);
+        const int dw = left + std::lround(x1 * sx) - dx, dh = top + std::lround(y1 * sy) - dy;
+
+        HRGN clip = CreateEllipticRgn(disc.left, disc.top, disc.right, disc.bottom);
+        if (!clip) return false;
+        const int saved = SaveDC(bgDc_);
+        bool ok = saved && SelectClipRgn(bgDc_, clip) != ERROR;
+        DeleteObject(clip);
+        if (ok) {
+            FillSolidRect(bgDc_, disc, kSlimMapBackdrop);
+            SetStretchBltMode(bgDc_, HALFTONE);
+            SetBrushOrgEx(bgDc_, 0, 0, nullptr);
+            const auto old = SelectObject(mapSrcDc_, map.hBitmap);
+            ok = old && StretchBlt(bgDc_, dx, dy, dw, dh, mapSrcDc_, x0, y0, x1 - x0, y1 - y0, SRCCOPY);
+            if (old) SelectObject(mapSrcDc_, old);
+        }
+        if (saved) RestoreDC(bgDc_, saved);
+        mapLeft_ = left;
+        mapTop_ = top;
+        mapSide_ = side;
+        mapWasTrench_ = trench;
+        mapCached_ = ok;
+        return ok;
+    }
+
+    static void DrawMarker(HDC dc, int cx, int cy, int r, bool open, COLORREF col) {
+        using namespace trainer::theme;
+        if (!open) {
+            DrawDiamond(dc, cx, cy, r + 2, kSlimMarkerRim);
+            DrawDiamond(dc, cx, cy, r + 1, col);
+            DrawDiamond(dc, cx, cy, std::max(1, r - 2), kSlimMarkerCore);
+        } else {
+            DrawCircle(dc, cx, cy, r + 2, kSlimMarkerRim);
+            DrawCircle(dc, cx, cy, r, col);
+            DrawCircle(dc, cx, cy, std::max(1, r - 3), kSlimMarkerCore);
+        }
+    }
+
+    static void DrawPlayerArrow(HDC dc, int cx, int cy, int half, float yaw) {
+        const float c = std::cos(yaw), s = std::sin(yaw);
+        auto pt = [&](float x, float y) -> POINT {
+            return {cx + std::lround(half * (x * c - y * s)),
+                    cy + std::lround(half * (x * s + y * c))};
+        };
+        const POINT arrow[4] = {pt(0, -1.15f), pt(0.78f, 0.72f), pt(0, 0.28f), pt(-0.78f, 0.72f)};
+        const POINT rim[4]   = {pt(0, -1.35f), pt(0.96f, 0.88f), pt(0, 0.28f), pt(-0.96f, 0.88f)};
+        HBRUSH brush = CreateSolidBrush(kSlimPlayerArrow);
+        HBRUSH rimBrush = CreateSolidBrush(kSlimMarkerRim);
+        HPEN pen = CreatePen(PS_SOLID, 1, kSlimMarkerRim);
+        HGDIOBJ ob = SelectObject(dc, rimBrush), op = SelectObject(dc, pen);
+        Polygon(dc, rim, 4);
+        SelectObject(dc, brush);
+        Polygon(dc, arrow, 4);
+        SelectObject(dc, op);
+        SelectObject(dc, ob);
+        DeleteObject(pen);
+        DeleteObject(brush);
+        DeleteObject(rimBrush);
+    }
+
+    HDC bgDc_ = nullptr;
+    HBITMAP bgBmp_ = nullptr;
+    HGDIOBJ bgOld_ = nullptr;
+    int bgW_ = 0, bgH_ = 0;
+    UINT bgDpi_ = 0;
+    bool bgValid_ = false;
+
+    HDC mapSrcDc_ = nullptr;
+    bool mapCached_ = false;
+    bool mapWasTrench_ = false;
+    int mapLeft_ = 0, mapTop_ = 0;
+    float mapSide_ = 0;
+
+    bool poseValid_ = false;
+    uint64_t poseWorld_ = 0;
+    float poseX_ = 0, poseZ_ = 0, yaw_ = 0;
+};
+
+} // namespace nrfw::slim
