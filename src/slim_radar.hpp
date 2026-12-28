@@ -35,6 +35,7 @@ constexpr COLORREF kSlimVendorMarker = RGB(0xFF, 0xB4, 0x2E); // warm gold squar
 constexpr COLORREF kSlimNpcMarker    = RGB(0xFF, 0xE8, 0x6B); // bright yellow circle - quest/activity NPC
 constexpr COLORREF kSlimQuestMarker  = RGB(0xFF, 0x6A, 0xD8); // magenta diamond - quest target
 constexpr COLORREF kSlimAreaMarker   = RGB(0xFF, 0x7A, 0xD6); // magenta hatch/outline - quest area
+constexpr COLORREF kSlimFinleyStar   = RGB(0xFF, 0xE2, 0x3D); // bright yellow star - Finley NPC (not configurable)
 constexpr COLORREF kSlimMapBackdrop  = RGB(0x12, 0x11, 0x10);
 constexpr COLORREF kSlimRingColor    = RGB(0xE6, 0xEF, 0xF5);
 
@@ -239,6 +240,27 @@ public:
         }
 
 
+        // Finley (roaming merchant NPC): always-on bright yellow star when within 120 m.
+        // Not exposed in the marker config panel.
+        if (snap.inWorld && snap.finley.liveStateResolved && poseValid_) {
+            const auto& fn = snap.finley;
+            const bool hasSpot = (fn.state == FinleyState::Trapped) ||
+                                 (fn.state == FinleyState::ActiveAtSpot && fn.activeSpotIndex >= 0);
+            if (hasSpot && !(fn.x == 0.0f && fn.z == 0.0f)) {
+                const float dx = fn.x - poseX_, dz = fn.z - poseZ_;
+                if (std::isfinite(dx) && std::isfinite(dz)) {
+                    const float horiz = std::hypot(dx, dz);
+                    if (horiz <= kRangeMeters) {
+                        const int px = cx + std::lround(dx * pxPerMeter);
+                        const int py = cy - std::lround(dz * pxPerMeter);
+                        if ((px - cx) * (px - cx) + (py - cy) * (py - cy) < radius * radius) {
+                            DrawStar(dc, px, py, S(10), kSlimFinleyStar);
+                        }
+                    }
+                }
+            }
+        }
+
         // Player arrow in the center.
         if (poseValid_) DrawPlayerArrow(dc, cx, cy, S(11), yaw_);
 
@@ -380,6 +402,29 @@ private:
         DrawShapeRaw(dc, cx, cy, r + 2, shape, kSlimMarkerRim);
         DrawShapeRaw(dc, cx, cy, r, shape, col);
         if (r >= 4) DrawShapeRaw(dc, cx, cy, std::max(1, r - 3), shape, kSlimMarkerCore);
+    }
+
+    static void DrawStar(HDC dc, int cx, int cy, int r, COLORREF col) {
+        constexpr double kPi = 3.14159265358979323846;
+        auto fillPoly = [&](int radius, COLORREF c) {
+            POINT pts[10];
+            for (int i = 0; i < 10; ++i) {
+                const double a = -kPi / 2.0 + i * kPi / 5.0;
+                const double rr = (i % 2 == 0) ? static_cast<double>(radius) : static_cast<double>(radius) * 0.45;
+                pts[i].x = cx + static_cast<LONG>(std::lround(std::cos(a) * rr));
+                pts[i].y = cy + static_cast<LONG>(std::lround(std::sin(a) * rr));
+            }
+            HBRUSH br = CreateSolidBrush(c);
+            HPEN pen = CreatePen(PS_SOLID, 1, c);
+            HGDIOBJ ob = SelectObject(dc, br), op = SelectObject(dc, pen);
+            Polygon(dc, pts, 10);
+            SelectObject(dc, op);
+            SelectObject(dc, ob);
+            DeleteObject(pen);
+            DeleteObject(br);
+        };
+        fillPoly(r + 3, kSlimMarkerRim);
+        fillPoly(r, col);
     }
 
     static void DrawMarker(HDC dc, int cx, int cy, int r, bool open, COLORREF col) {

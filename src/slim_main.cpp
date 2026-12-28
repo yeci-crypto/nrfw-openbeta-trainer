@@ -90,6 +90,8 @@ constexpr COLORREF kCtlTextDim = RGB(0xB8, 0x96, 0x84); // disabled selected lab
 constexpr COLORREF kSwitchOff  = RGB(0x3A, 0x39, 0x3B); // switch track (off)
 constexpr COLORREF kSwitchKnob = RGB(0xFF, 0xFF, 0xFF); // square switch knob
 constexpr COLORREF kRadarWell  = RGB(0x20, 0x1E, 0x20); // translucent settings plate
+constexpr COLORREF kFinleyGold = RGB(0xFF, 0xE2, 0x3D); // Finley message / minimap star
+constexpr ULONGLONG kMsgRotateMs = 30000; // message strip alternates every 30 s
 
 enum HitId : int {
     H_NONE = 0,
@@ -186,6 +188,7 @@ struct App {
     uint64_t lastShortcutsRev = ~0ULL;
     uint64_t weatherAppliedRev = 0;
     uint64_t timeAppliedRev = 0;
+    ULONGLONG startTickMs = 0; // reference tick for the 30 s message-strip rotation
 };
 
 App g;
@@ -859,6 +862,53 @@ void DrawCircleButtonFace(HDC dc, const RECT& rc, bool hover, bool active) {
     DeleteObject(br);
 }
 
+// Single-line description of Finley's current known location, drawn from the
+// read-only Finley snapshot and the bundled spot catalog. Empty when unknown.
+std::wstring FinleyLocationText() {
+    if (!g.snap.inWorld) return L"";
+    const auto& f = g.snap.finley;
+    if (!f.liveStateResolved || f.state == FinleyState::Unknown) return L"";
+    if (f.state == FinleyState::Absent) return L"芬利：本轮未出现";
+    const nrfw::FinleySpotEntry* spot = nullptr;
+    size_t count = 0;
+    const auto* spots = nrfw::GetFinleySpots(&count);
+    if (spots) {
+        for (size_t i = 0; i < count; ++i) {
+            if (f.state == FinleyState::Trapped) {
+                if (spots[i].kind == nrfw::FinleySpotKind::TrappedCell) { spot = &spots[i]; break; }
+            } else if (f.state == FinleyState::ActiveAtSpot && f.activeSpotIndex >= 0 &&
+                       spots[i].index == f.activeSpotIndex) {
+                spot = &spots[i];
+                break;
+            }
+        }
+    }
+    if (!spot) return L"";
+    std::wstring text = L"芬利：";
+    if (f.state == FinleyState::Trapped) {
+        text += L"被困 · ";
+        text += spot->regionZh ? spot->regionZh : L"";
+        text += L"·";
+        text += spot->nameZh;
+        return text;
+    }
+    if (spot->regionZh && *spot->regionZh) {
+        text += spot->regionZh;
+        text += L"·";
+    }
+    text += spot->nameZh;
+    if (g.snap.heroPosValid) {
+        const float dx = f.x - g.snap.heroPosX, dz = f.z - g.snap.heroPosZ;
+        const float horiz = std::hypot(dx, dz);
+        if (std::isfinite(horiz)) {
+            wchar_t db[64]{};
+            swprintf(db, 64, L" · %ls %.0fm", CompassText(dx, dz).c_str(), static_cast<double>(horiz));
+            text += db;
+        }
+    }
+    return text;
+}
+
 void DrawMinimapUi(HDC dc, const Layout& L) {
     const COLORREF iconCol = RGB(0xEC, 0xE8, 0xE8);
     const COLORREF iconHover = RGB(0xFF, 0xFF, 0xFF);
@@ -904,15 +954,30 @@ void DrawMinimapUi(HDC dc, const Layout& L) {
         AddHit(H_CLOSE, L.closeBtn, 0, true);
     }
 
-    // Transient feedback / auto-update status sits in its own strip below the
-    // minimap circle so it never overlaps the map or the rim buttons.
+    // Message strip below the minimap alternates every 30 s between the latest
+    // message (transient feedback / auto-update status) and Finley's location.
     const auto upd = slim::AutoUpdateGetStatus();
-    const std::wstring& stripText = g.snap.lastActionMessage.empty() ? upd.message : g.snap.lastActionMessage;
+    const bool hasAction = !g.snap.lastActionMessage.empty();
+    const std::wstring msgText = hasAction ? g.snap.lastActionMessage : upd.message;
+    const COLORREF msgCol = hasAction ? (g.snap.lastActionSuccess ? kAccentSage : kTextAlert)
+                                      : (upd.isError ? kTextAlert : kAccent);
+    const std::wstring finText = FinleyLocationText();
+    const ULONGLONG elapsed = g.startTickMs ? (GetTickCount64() - g.startTickMs) : 0;
+    const bool finleyPage = ((elapsed / kMsgRotateMs) % 2ULL) == 1ULL;
+    std::wstring stripText;
+    COLORREF col = msgCol;
+    if (finleyPage && !finText.empty()) {
+        stripText = finText;
+        col = kFinleyGold;
+    } else if (!msgText.empty()) {
+        stripText = msgText;
+        col = msgCol;
+    } else if (!finText.empty()) {
+        stripText = finText;
+        col = kFinleyGold;
+    }
     if (!stripText.empty()) {
         RECT trc{L.msg.left + S(10), L.msg.top + S(2), L.msg.right - S(10), L.msg.bottom + S(2)};
-        const COLORREF col = g.snap.lastActionMessage.empty()
-                                 ? (upd.isError ? kTextAlert : kAccent)
-                                 : (g.snap.lastActionSuccess ? kAccentSage : kTextAlert);
         DrawTextShadowed(dc, stripText, trc, g.fSmall, col, DT_CENTER | DT_END_ELLIPSIS);
     }
 }
@@ -1221,6 +1286,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE: {
         g.hwnd = hwnd;
+        g.startTickMs = GetTickCount64();
         g.dpi = GetDpiForWindow(hwnd);
         if (g.dpi == 0) g.dpi = 96;
         CreateFonts();
