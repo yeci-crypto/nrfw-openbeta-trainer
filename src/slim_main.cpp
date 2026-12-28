@@ -963,9 +963,10 @@ void DrawMinimapUi(HDC dc, const Layout& L) {
     }
 
     // Message strip below the minimap: 30 s slots. The first three cycles each
-    // launch include the clickable simulator link and (when a previous abnormal
-    // exit is pending) the clickable abnormal-log reminder; afterwards the strip
-    // keeps alternating between the latest message and Finley's location.
+    // launch include the clickable simulator announcement and (when a previous
+    // abnormal exit is pending) the clickable abnormal-log reminder; afterwards
+    // the strip alternates between the latest message and Finley's location, with
+    // each special announcement still having a 10% chance per slot.
     const auto upd = slim::AutoUpdateGetStatus();
     const bool hasAction = !g.snap.lastActionMessage.empty();
     const std::wstring msgText = hasAction ? g.snap.lastActionMessage : upd.message;
@@ -980,14 +981,32 @@ void DrawMinimapUi(HDC dc, const Layout& L) {
     kinds[kindCount++] = 2;
     if (g.launchHadPending) kinds[kindCount++] = 3;
     int wantKind = slot % 2;
-    if (kindCount > 2 && slot < kindCount * 3) wantKind = kinds[slot % kindCount];
+    const int fixedSlots = kindCount * 3;
+    if (kindCount > 2 && slot < fixedSlots) {
+        wantKind = kinds[slot % kindCount];
+    } else if (kindCount > 2) {
+        // Deterministic per-slot pseudo-random roll (stable across repaints).
+        auto roll = [](uint64_t key) -> double {
+            key += 0x9E3779B97F4A7C15ULL;
+            key = (key ^ (key >> 30)) * 0xBF58476D1CE4E5B9ULL;
+            key = (key ^ (key >> 27)) * 0x94D049BB133111EBULL;
+            key ^= (key >> 31);
+            return static_cast<double>(key >> 11) * (1.0 / 9007199254740992.0);
+        };
+        const uint64_t base = static_cast<uint64_t>(g.startTickMs) ^
+                              (static_cast<uint64_t>(slot) * 0x9E3779B97F4A7C15ULL);
+        const double rSim = roll(base);
+        const double rAbn = roll(base ^ 0xD1B54A32D192ED03ULL);
+        if (rSim < 0.10) wantKind = 2;
+        else if (rAbn < 0.10 && slim::diag::HasPendingReport()) wantKind = 3;
+    }
 
     std::wstring stripText;
     COLORREF col = msgCol;
     int clickHit = H_NONE;
     auto resolve = [&](int kind) -> bool {
         if (kind == 2) {
-            stripText = L"模拟器在线版 · 点击打开";
+            stripText = L"恶意不息配装管理器在线版，点击打开";
             col = IsHover(H_MSG_SIM, 0) ? RGB(0xFF, 0xFF, 0xFF) : kSimLinkCol;
             clickHit = H_MSG_SIM;
             return true;
