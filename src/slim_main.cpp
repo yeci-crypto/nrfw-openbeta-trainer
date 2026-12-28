@@ -1653,7 +1653,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     const int initW = MulDiv(WIN_W, static_cast<int>(sysDpi), 96);
     const int initH = MulDiv(ComputeLayout().totalH, static_cast<int>(sysDpi), 96);
     HWND hwnd = CreateWindowExW(WS_EX_APPWINDOW | WS_EX_LAYERED, wc.lpszClassName,
-                                L"我做的MINIMAP小地图",
+                                L"恶意不息职业测试版小地图",
                                 WS_POPUP, CW_USEDEFAULT, CW_USEDEFAULT, initW, initH,
                                 nullptr, nullptr, hInst, nullptr);
     if (!hwnd) return 1;
@@ -1665,7 +1665,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     g.engine->SetEnglishUi(false);
     if (!g.engine->Start(reinterpret_cast<uintptr_t>(hwnd))) {
         slim::diag::Log(L"ENGINE", L"engine Start failed");
-        MessageBoxW(hwnd, L"引擎启动失败", L"我做的MINIMAP小地图", MB_ICONERROR);
+        MessageBoxW(hwnd, L"引擎启动失败", L"恶意不息职业测试版小地图", MB_ICONERROR);
         DestroyWindow(hwnd);
         return 1;
     }
