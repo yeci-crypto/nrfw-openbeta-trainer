@@ -42,6 +42,8 @@ namespace {
 constexpr int WIN_W = 300;
 // Circular minimap is the core; shortcut list and settings panels hang below it.
 constexpr int MAP_AREA_H = 300;
+constexpr int MSG_STRIP_H = 22;     // status message strip between minimap and panels
+constexpr int TOP_H = MAP_AREA_H + MSG_STRIP_H;
 constexpr int MAP_CX = 150;
 constexpr int MAP_CY = 150;
 constexpr int MAP_RADIUS = 136;
@@ -355,6 +357,7 @@ void SendSlimMerits(const LiveSnapshot& s) {
 // ------------------------------------------------------------------ layout
 struct Layout {
     RECT map{};
+    RECT msg{};
     RECT pinBtn{};
     RECT listBtn{};
     RECT settingsBtn{};
@@ -382,6 +385,7 @@ RECT RimButtonRect(int clockHour) {
 Layout ComputeLayout() {
     Layout L{};
     L.map = Sc(0, 0, WIN_W, MAP_AREA_H);
+    L.msg = Sc(0, MAP_AREA_H, WIN_W, TOP_H);
 
     // Four circular buttons ride the minimap circle: pin(5), list(6), settings(7), close(8).
     L.pinBtn = RimButtonRect(5);
@@ -389,7 +393,7 @@ Layout ComputeLayout() {
     L.settingsBtn = RimButtonRect(7);
     L.closeBtn = RimButtonRect(8);
 
-    int y = MAP_AREA_H;
+    int y = TOP_H;
     if (g.showList) {
         L.listH = ListPanelHeight();
         L.list = Sc(0, y, WIN_W, y + L.listH);
@@ -728,11 +732,12 @@ void DrawMinimapUi(HDC dc, const Layout& L) {
         AddHit(H_CLOSE, L.closeBtn, 0, true);
     }
 
-    // Transient feedback / auto-update status floats over the top of the circle.
+    // Transient feedback / auto-update status sits in its own strip below the
+    // minimap circle so it never overlaps the map or the rim buttons.
     const auto upd = slim::AutoUpdateGetStatus();
     const std::wstring& stripText = g.snap.lastActionMessage.empty() ? upd.message : g.snap.lastActionMessage;
     if (!stripText.empty()) {
-        RECT trc{L.map.left + S(10), L.map.top + S(2), L.map.right - S(10), L.map.top + S(20)};
+        RECT trc{L.msg.left + S(10), L.msg.top, L.msg.right - S(10), L.msg.bottom};
         const COLORREF col = g.snap.lastActionMessage.empty()
                                  ? (upd.isError ? kTextAlert : kAccent)
                                  : (g.snap.lastActionSuccess ? kAccentSage : kTextAlert);
