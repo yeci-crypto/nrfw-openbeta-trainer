@@ -995,22 +995,26 @@ std::wstring FinleyLocationText() {
     return text;
 }
 
-// Current version plus auto-update capability / failure hint for the strip.
-// `warn` is true when automatic replacement is unavailable or the last check failed.
+// Current version plus update state for the strip. Normal state stays minimal
+// ("v0.4.8 已是最新版本"); update problems surface the reason and manual download.
 std::wstring VersionUpdateText(bool& warn) {
-    std::wstring text = L"v";
-    text += slim::diag::Version();
+    std::wstring version = slim::diag::Version();
+    const std::wstring suffix = L"-slim";
+    if (version.size() > suffix.size() &&
+        version.compare(version.size() - suffix.size(), suffix.size(), suffix) == 0) {
+        version.resize(version.size() - suffix.size());
+    }
+    const std::wstring base = L"v" + version;
     if (!slim::AutoUpdateCanSelfReplace()) {
         warn = true;
-        text += L" · 自动更新不可用 · 点击手动下载";
-    } else if (slim::AutoUpdateLastCheckFailed()) {
-        warn = true;
-        text += L" · 自动更新检查失败 · 点击手动下载";
-    } else {
-        warn = false;
-        text += L" · 自动更新可用 · 失败请手动下载";
+        return base + L" · 自动更新不可用 · 点击手动下载";
     }
-    return text;
+    if (slim::AutoUpdateLastCheckFailed()) {
+        warn = true;
+        return base + L" · 自动更新检查失败 · 点击手动下载";
+    }
+    warn = false;
+    return base + L" 已是最新版本";
 }
 
 void DrawMinimapUi(HDC dc, const Layout& L) {
@@ -1120,9 +1124,13 @@ void DrawMinimapUi(HDC dc, const Layout& L) {
         if (kind == 4) {
             bool warn = false;
             stripText = VersionUpdateText(warn);
-            col = IsHover(H_MSG_UPDATE, 0) ? RGB(0xFF, 0xFF, 0xFF)
-                                           : (warn ? kUpdateWarnCol : kUpdateCol);
-            clickHit = H_MSG_UPDATE;
+            if (warn) {
+                col = IsHover(H_MSG_UPDATE, 0) ? RGB(0xFF, 0xFF, 0xFF) : kUpdateWarnCol;
+                clickHit = H_MSG_UPDATE;
+            } else {
+                col = kUpdateCol;
+                clickHit = H_NONE;
+            }
             return true;
         }
         if (kind == 1) {
