@@ -287,6 +287,7 @@ if ($Slim) {
         (Join-Path $SrcDir "finley_catalog.cpp"),
         (Join-Path $SrcDir "whisper_catalog.cpp"),
         (Join-Path $SrcDir "slim_autoupdate.cpp"),
+        (Join-Path $SrcDir "slim_bridge.cpp"),
         (Join-Path $SrcDir "slim_diag.cpp"),
         (Join-Path $SrcDir "slim_main.cpp")
     )

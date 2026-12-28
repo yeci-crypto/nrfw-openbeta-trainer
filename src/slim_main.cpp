@@ -1340,11 +1340,11 @@ void RestorePreviousFocus() {
 // vendor, enchant, repair, crafting...) is open; restores it when closed.
 void SyncMenuVisibility() {
     if (!g.hwnd) return;
-    const bool hide = g.snap.inWorld && (g.snap.playerMenuOpen || g.snap.cinematicPlaying);
+    const bool hide = g.snap.inWorld && (g.snap.slim.playerMenuOpen || g.snap.slim.cinematicPlaying);
     if (hide == g.menuHidden) return;
     g.menuHidden = hide;
     slim::diag::Log(L"UI", L"menu=%d cinematic=%d -> overlay %ls",
-                    g.snap.playerMenuOpen ? 1 : 0, g.snap.cinematicPlaying ? 1 : 0,
+                    g.snap.slim.playerMenuOpen ? 1 : 0, g.snap.slim.cinematicPlaying ? 1 : 0,
                     hide ? L"hidden" : L"shown");
     if (hide) {
         g.mouseInside = false;

@@ -163,8 +163,8 @@ public:
         // Quest / bounty areas: approximate translucent circle (1/2-tone hatch plus a thin
         // outline), clipped to the minimap disc. Radius comes from the game's marker data;
         // exact shape fidelity is not required.
-        if (style.showArea && snap.inWorld && snap.mapMarkers && poseValid_) {
-            for (const auto& mk : *snap.mapMarkers) {
+        if (style.showArea && snap.inWorld && snap.slim.mapMarkers && poseValid_) {
+            for (const auto& mk : *snap.slim.mapMarkers) {
                 if (mk.kind != MapMarkerKind::Area) continue;
                 const float dx = mk.x - poseX_, dz = mk.z - poseZ_;
                 if (!std::isfinite(dx) || !std::isfinite(dz)) continue;
@@ -193,8 +193,8 @@ public:
 
         // Vendors (gold square), quest/activity NPCs (yellow circle) and quest targets
         // (magenta diamond). Distinct shapes/colors from the cool-tone shortcut markers.
-        if (snap.inWorld && snap.mapMarkers && poseValid_) {
-            for (const auto& mk : *snap.mapMarkers) {
+        if (snap.inWorld && snap.slim.mapMarkers && poseValid_) {
+            for (const auto& mk : *snap.slim.mapMarkers) {
                 if (mk.kind == MapMarkerKind::Area || mk.kind == MapMarkerKind::Unknown) continue;
                 const float dx = mk.x - poseX_, dz = mk.z - poseZ_;
                 if (!std::isfinite(dx) || !std::isfinite(dz)) continue;

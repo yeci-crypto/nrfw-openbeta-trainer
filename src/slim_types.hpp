@@ -1,0 +1,66 @@
+// ============================================================================
+// Slim overlay-only types. Kept out of trainer_api.hpp's upstream-edited body so
+// shared-file changes stay at one include + one field (see docs / slim_bridge).
+// ============================================================================
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace nrfw {
+
+// --- World map markers (read-only, from Moon.Forsaken.MapMarkersAggregator) ---
+// Vendors, quest/activity NPCs, quest targets and circular quest/bounty areas that
+// the game itself renders on its map. Purely informational; never writes memory.
+enum class MapMarkerKind : uint8_t {
+    Unknown = 0,
+    Vendor,  // .vendors.*
+    Npc,     // activities.npc.*
+    Quest,   // questTitle / quest targets
+    Area,    // ShowCircle / .bounties.* (radius in meters)
+};
+
+struct MapMarkerSnapshot {
+    MapMarkerKind kind = MapMarkerKind::Unknown;
+    float x = 0.0f, z = 0.0f; // world horizontal coordinates (meters)
+    float radius = 0.0f;      // meters, > 0 for Area markers
+    bool showCircle = false;
+    std::wstring nameZh, nameEn;
+    std::string id;           // localization key, used for classification
+};
+using SharedMapMarkerList = std::shared_ptr<const std::vector<MapMarkerSnapshot>>;
+
+// Minimap marker presentation chosen by the user (persisted in slim_config.json).
+enum class RadarIconShape : uint8_t {
+    Diamond = 0,
+    Circle,
+    Square,
+    Triangle,
+};
+
+struct RadarMarkerStyle {
+    bool showShortcuts = true;
+    bool showVendor = true;
+    bool showNpc = true;
+    bool showQuest = true;
+    bool showArea = true;
+    RadarIconShape vendorShape = RadarIconShape::Square;
+    RadarIconShape npcShape = RadarIconShape::Circle;
+    RadarIconShape questShape = RadarIconShape::Diamond;
+};
+
+// Read-only overlay state polled from the game by slim_bridge.cpp.
+struct SlimOverlayState {
+    // True while any PlayerMenu screen is open (inventory, map, options, NPC dialogue,
+    // NPC trade, house/inn chests, vendor, enchant, repair, crafting, ...).
+    bool playerMenuOpen = false;
+    // True while a cinematic / nano-cinematic / vignette timeline is playing.
+    bool cinematicPlaying = false;
+    // Vendors / quest NPCs / quest targets / quest areas from MapMarkersAggregator.
+    SharedMapMarkerList mapMarkers;
+    uint64_t mapMarkersRevision = 0;
+};
+
+} // namespace nrfw
