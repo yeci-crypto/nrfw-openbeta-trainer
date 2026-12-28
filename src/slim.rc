@@ -16,8 +16,8 @@
 201 RCDATA "nrfw_assets.pak"
 
 1 VERSIONINFO
-FILEVERSION     0,4,7,0
-PRODUCTVERSION  0,4,7,0
+FILEVERSION     0,4,8,0
+PRODUCTVERSION  0,4,8,0
 FILEFLAGSMASK   0x3fL
 FILEFLAGS       0x0L
 FILEOS          0x40004L
@@ -31,13 +31,13 @@ BEGIN
             VALUE "Comments",         "Slim personal build of the NRFW Open Beta Trainer. 100% FREEWARE - NOT FOR SALE. Author: MoonKnight (Venompool888)."
             VALUE "CompanyName",      "MoonKnight (Venompool888)"
             VALUE "FileDescription",  "NRFW Slim Trainer [100% FREE / NOT FOR SALE] by MoonKnight (Venompool888)"
-            VALUE "FileVersion",      "0.4.7-slim"
+            VALUE "FileVersion",      "0.4.8-slim"
             VALUE "InternalName",     "MoonKnight_Venompool888_NRFW_Slim_Trainer"
             VALUE "LegalCopyright",   "Copyright (c) 2026 MoonKnight (Venompool888 / venompool). All Rights Reserved. Freeware - Not For Sale."
             VALUE "LegalTrademarks",  "MoonKnight / Venompool888"
             VALUE "OriginalFilename", "NRFW_Slim_Trainer.exe"
             VALUE "ProductName",      "NRFW Slim Trainer by MoonKnight (Venompool888)"
-            VALUE "ProductVersion",   "0.4.7-slim"
+            VALUE "ProductVersion",   "0.4.8-slim"
         END
     END
     BLOCK "VarFileInfo"

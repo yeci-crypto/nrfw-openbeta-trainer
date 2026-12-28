@@ -20,6 +20,7 @@
 #include "asset_manifest.hpp"
 #include "slim_autoupdate.hpp"
 #include "slim_config.hpp"
+#include "slim_diag.hpp"
 #include "slim_radar.hpp"
 #include "theme.hpp"
 #include "trainer_api.hpp"
@@ -1051,6 +1052,12 @@ void Present() {
 
     HDC screen = GetDC(nullptr);
     if (!screen) return;
+    static DWORD lastPresentErr = 0;
+    auto logPresentFail = [](const wchar_t* where, DWORD err) {
+        if (err == lastPresentErr) return;
+        lastPresentErr = err;
+        slim::diag::Log(L"UI", L"Present failed at %ls (win32=%lu)", where, err);
+    };
     HDC mem = CreateCompatibleDC(screen);
     BITMAPINFO bi{};
     bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -1062,6 +1069,7 @@ void Present() {
     void* bits = nullptr;
     HBITMAP bmp = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
     if (!bmp || !bits) {
+        logPresentFail(L"CreateDIBSection", GetLastError());
         if (bmp) DeleteObject(bmp);
         DeleteDC(mem);
         ReleaseDC(nullptr, screen);
@@ -1095,7 +1103,9 @@ void Present() {
     POINT src{0, 0};
     SIZE size{w, h};
     BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
-    UpdateLayeredWindow(g.hwnd, screen, &dst, &size, mem, &src, 0, &blend, ULW_ALPHA);
+    if (!UpdateLayeredWindow(g.hwnd, screen, &dst, &size, mem, &src, 0, &blend, ULW_ALPHA)) {
+        logPresentFail(L"UpdateLayeredWindow", GetLastError());
+    }
 
     SelectObject(mem, old);
     DeleteObject(bmp);
@@ -1106,6 +1116,7 @@ void Present() {
 // ------------------------------------------------------------------ actions
 void Activate(int id, int arg) {
     if (!g.engine) return;
+    slim::diag::Log(L"UI", L"activate id=%d arg=%d", id, arg);
     const auto snap = g.engine->GetSnapshot();
     if (id == H_LIST) {
         const bool open = !g.showList;
@@ -1262,6 +1273,8 @@ void SyncMenuVisibility() {
     const bool hide = g.snap.inWorld && g.snap.playerMenuOpen;
     if (hide == g.menuHidden) return;
     g.menuHidden = hide;
+    slim::diag::Log(L"UI", L"player menu %ls -> overlay %ls", hide ? L"open" : L"closed",
+                    hide ? L"hidden" : L"shown");
     if (hide) {
         g.mouseInside = false;
         g.cursorX = g.cursorY = -1;
@@ -1292,10 +1305,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         CreateFonts();
         PlaceWindowInitially();
         SetTimer(hwnd, 1, 100, nullptr);
+        slim::diag::Log(L"UI", L"WM_CREATE hwnd=%p dpi=%u rect=(%d,%d %dx%d)", hwnd, g.dpi,
+                        g.cfg.posX, g.cfg.posY, S(WIN_W), S(ComputeLayout().totalH));
         return 0;
     }
     case WM_DPICHANGED: {
         g.dpi = HIWORD(wp);
+        slim::diag::Log(L"UI", L"WM_DPICHANGED dpi=%u", g.dpi);
         CreateFonts();
         const RECT* suggested = reinterpret_cast<const RECT*>(lp);
         const int w = S(WIN_W), h = static_cast<int>(DesiredHeight());
@@ -1311,7 +1327,26 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         slim::AutoUpdateRequestCheck();
         TrackForegroundWindow();
         if (wp == 1 && g.engine) {
+            const ULONGLONG hbNow = GetTickCount64();
+            static ULONGLONG lastHbMs = 0;
+            if (lastHbMs != 0 && hbNow - lastHbMs > 1500) {
+                slim::diag::Log(L"UI", L"timer stall %.0f ms", static_cast<double>(hbNow - lastHbMs));
+            }
+            lastHbMs = hbNow;
             g.snap = g.engine->GetSnapshot();
+            static int lastConn = -1, lastWorld = -1;
+            const int conn = g.snap.connected ? 1 : 0;
+            if (conn != lastConn) {
+                lastConn = conn;
+                slim::diag::Log(L"ENGINE", L"connected=%d status=%ls", conn, g.snap.statusMessage.c_str());
+            }
+            const int inWorld = g.snap.inWorld ? 1 : 0;
+            if (inWorld != lastWorld) {
+                lastWorld = inWorld;
+                slim::diag::Log(L"ENGINE", L"inWorld=%d rev=%llu access=%d", inWorld,
+                                static_cast<unsigned long long>(g.snap.worldRevision),
+                                static_cast<int>(g.snap.accessMode));
+            }
             SyncMenuVisibility();
             SendSlimMerits(g.snap);
             if (g.snap.shortcutsRevision != g.lastShortcutsRev) {
@@ -1404,8 +1439,18 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_SIZE:
+        slim::diag::Log(L"UI", L"WM_SIZE %dx%d minimized=%d", LOWORD(lp), HIWORD(lp), wp == SIZE_MINIMIZED ? 1 : 0);
         if (g.engine) g.engine->SetShortcutsScanEnabled(wp != SIZE_MINIMIZED);
         InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    case WM_QUERYENDSESSION:
+        slim::diag::Log(L"UI", L"WM_QUERYENDSESSION");
+        return TRUE;
+    case WM_ENDSESSION:
+        if (wp) {
+            slim::diag::Log(L"UI", L"WM_ENDSESSION -> shutting down cleanly");
+            slim::diag::Shutdown();
+        }
         return 0;
     case WM_DESTROY:
         KillTimer(hwnd, 1);
@@ -1414,6 +1459,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g.engine->RequestStop();
             g.engine->Stop();
         }
+        slim::diag::Shutdown();
         PostQuitMessage(0);
         return 0;
     default:
@@ -1426,7 +1472,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     g.inst = hInst;
+    slim::diag::Init(hInst);
     LoadConfig();
+    slim::diag::Log(L"CFG", L"config loaded: pos=(%d,%d) topmost=%d mm=%d%d%d%d%d", g.cfg.posX, g.cfg.posY,
+                    g.topmost ? 1 : 0, g.cfg.mmShortcuts ? 1 : 0, g.cfg.mmVendor ? 1 : 0, g.cfg.mmNpc ? 1 : 0,
+                    g.cfg.mmQuest ? 1 : 0, g.cfg.mmArea ? 1 : 0);
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -1442,7 +1492,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     const int initW = MulDiv(WIN_W, static_cast<int>(sysDpi), 96);
     const int initH = MulDiv(ComputeLayout().totalH, static_cast<int>(sysDpi), 96);
     HWND hwnd = CreateWindowExW(WS_EX_APPWINDOW | WS_EX_LAYERED, wc.lpszClassName,
-                                L"NRFW 精简版 v0.4.7 · MoonKnight (Venompool888) · 免费 · 严禁倒卖",
+                                L"NRFW 精简版 v0.4.8 · MoonKnight (Venompool888) · 免费 · 严禁倒卖",
                                 WS_POPUP, CW_USEDEFAULT, CW_USEDEFAULT, initW, initH,
                                 nullptr, nullptr, hInst, nullptr);
     if (!hwnd) return 1;
@@ -1451,15 +1501,18 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     g.engine = std::make_unique<TrainerEngine>();
     g.engine->SetEnglishUi(false);
     if (!g.engine->Start(reinterpret_cast<uintptr_t>(hwnd))) {
+        slim::diag::Log(L"ENGINE", L"engine Start failed");
         MessageBoxW(hwnd, L"引擎启动失败", L"NRFW 精简版", MB_ICONERROR);
         DestroyWindow(hwnd);
         return 1;
     }
+    slim::diag::Log(L"ENGINE", L"engine started");
     g.engine->SetShortcutsScanEnabled(true);
     ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     SetWindowPos(hwnd, g.topmost ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     UpdateWindow(hwnd);
+    slim::diag::NotifyWindowReady(hwnd);
     slim::AutoUpdateStart(hwnd);
 
     MSG msg{};
@@ -1471,5 +1524,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     g.visualRadar.Invalidate();
     g.assets.Shutdown();
     DestroyFonts();
+    slim::diag::Shutdown();
     return 0;
 }
