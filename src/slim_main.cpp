@@ -42,7 +42,7 @@ namespace {
 constexpr int WIN_W = 300;
 // Circular minimap is the core; shortcut list and settings panels hang below it.
 constexpr int MAP_AREA_H = 300;
-constexpr int MSG_STRIP_H = 22;     // status message strip between minimap and panels
+constexpr int MSG_STRIP_H = 26;     // status message strip between minimap and panels
 constexpr int TOP_H = MAP_AREA_H + MSG_STRIP_H;
 constexpr int MAP_CX = 150;
 constexpr int MAP_CY = 150;
@@ -737,7 +737,7 @@ void DrawMinimapUi(HDC dc, const Layout& L) {
     const auto upd = slim::AutoUpdateGetStatus();
     const std::wstring& stripText = g.snap.lastActionMessage.empty() ? upd.message : g.snap.lastActionMessage;
     if (!stripText.empty()) {
-        RECT trc{L.msg.left + S(10), L.msg.top, L.msg.right - S(10), L.msg.bottom};
+        RECT trc{L.msg.left + S(10), L.msg.top + S(2), L.msg.right - S(10), L.msg.bottom + S(2)};
         const COLORREF col = g.snap.lastActionMessage.empty()
                                  ? (upd.isError ? kTextAlert : kAccent)
                                  : (g.snap.lastActionSuccess ? kAccentSage : kTextAlert);
@@ -793,8 +793,9 @@ void PaintAll(HDC dc, const RECT& cr) {
     FillSolidRect(dc, cr, RGB(1, 1, 1));
     const Layout L = ComputeLayout();
 
-    // Circular terrain minimap is the core.
-    g.radarDisc = g.visualRadar.Paint(dc, L.map, 0, g.snap, g.dpi, g.assets, true);
+    // Circular minimap is the core and keeps its background fully transparent:
+    // only rings, markers, the player arrow and the rim buttons are drawn.
+    g.radarDisc = g.visualRadar.Paint(dc, L.map, 0, g.snap, g.dpi, g.assets, false);
     DrawMinimapUi(dc, L);
     if (g.showList) DrawListPanel(dc, L.list);
     if (g.showSettings) DrawSettings(dc, L.settings);
@@ -834,20 +835,13 @@ void Present() {
 
     unsigned char* px = static_cast<unsigned char*>(bits);
     const int count = w * h;
-    const auto disc = g.radarDisc;
-    const int r2 = disc.radius * disc.radius;
     for (int i = 0; i < count; ++i) {
         unsigned char* p = px + static_cast<size_t>(i) * 4;
         int m = p[0];
         if (p[1] > m) m = p[1];
         if (p[2] > m) m = p[2];
-        int a = m * 4; // nearly-black base ~1.6%, map transparent, plates ~30-56%, any text/mark opaque
+        int a = m * 4; // nearly-black base ~1.6%, minimap transparent, plates ~30-56%, any text/mark opaque
         if (a > 255) a = 255;
-        if (disc.valid) {
-            const int x = i % w, y = i / w;
-            const int dx = x - disc.cx, dy = y - disc.cy;
-            if (dx * dx + dy * dy <= r2) a = 255; // minimap disc stays opaque
-        }
         p[3] = static_cast<unsigned char>(a);
     }
 
@@ -866,23 +860,28 @@ void Present() {
 }
 
 // ------------------------------------------------------------------ actions
-void TogglePanel(bool& flag) {
-    flag = !flag;
-    g.hoverId = H_NONE;
-    g.hoverArg = 0;
-    g.hits.clear();
-    ResizeToContent();
-    InvalidateRect(g.hwnd, nullptr, FALSE);
-}
-
 void Activate(int id, int arg) {
     if (!g.engine) return;
     const auto snap = g.engine->GetSnapshot();
     if (id == H_LIST) {
-        TogglePanel(g.showList);
+        const bool open = !g.showList;
+        g.showList = open;
+        if (open) g.showSettings = false;
+        g.hoverId = H_NONE;
+        g.hoverArg = 0;
+        g.hits.clear();
+        ResizeToContent();
+        InvalidateRect(g.hwnd, nullptr, FALSE);
         return;
     } else if (id == H_SETTINGS) {
-        TogglePanel(g.showSettings);
+        const bool open = !g.showSettings;
+        g.showSettings = open;
+        if (open) g.showList = false;
+        g.hoverId = H_NONE;
+        g.hoverArg = 0;
+        g.hits.clear();
+        ResizeToContent();
+        InvalidateRect(g.hwnd, nullptr, FALSE);
         return;
     } else if (id == H_PIN) {
         g.topmost = !g.topmost;
