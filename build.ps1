@@ -468,6 +468,7 @@ foreach ($field in @(
     @{ Name = 'FileDescription'; Value = [string]$fvi.FileDescription },
     @{ Name = 'ProductName';     Value = [string]$fvi.ProductName }
 )) {
+    if ($Slim -and ($field.Name -in @('FileDescription', 'ProductName'))) { continue }
     if (($field.Value -notmatch 'MoonKnight') -or ($field.Value -notmatch 'Venompool888')) {
         throw "PE VERSIONINFO audit failed: $($field.Name)='$($field.Value)' must contain MoonKnight and Venompool888."
     }

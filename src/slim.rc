@@ -31,13 +31,13 @@ BEGIN
         BEGIN
             VALUE "Comments",         "Slim personal minimap build of the NRFW Open Beta Trainer. 100% FREEWARE - NOT FOR SALE. Author: MoonKnight (Venompool888)."
             VALUE "CompanyName",      "MoonKnight (Venompool888)"
-            VALUE "FileDescription",  "恶意不息职业测试版小地图 by MoonKnight (Venompool888) [100% FREE / NOT FOR SALE]"
+            VALUE "FileDescription",  "恶意不息职业测试版小地图"
             VALUE "FileVersion",      "0.4.8-slim"
             VALUE "InternalName",     "Yeci_NRFW_Slim_Minimap_Trainer"
             VALUE "LegalCopyright",   "Copyright (c) 2026 MoonKnight (Venompool888 / venompool). All Rights Reserved. Freeware - Not For Sale."
             VALUE "LegalTrademarks",  "MoonKnight / Venompool888"
             VALUE "OriginalFilename", "NRFW_Slim_Trainer.exe"
-            VALUE "ProductName",      "恶意不息职业测试版小地图 by MoonKnight (Venompool888)"
+            VALUE "ProductName",      "恶意不息职业测试版小地图"
             VALUE "ProductVersion",   "0.4.8-slim"
         END
     END
