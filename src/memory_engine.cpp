@@ -891,6 +891,7 @@ struct ActiveWorldContext : WorldIdentity {
     uintptr_t verifiedFrame = 0;
     uintptr_t predictedFrame = 0;
     uintptr_t playersApi = 0;
+    uintptr_t viewFrame = 0;
     FrameEcsCache verEcs{};
     FrameEcsCache predEcs{};
     ComponentLoc verHealthLoc{};
@@ -5333,6 +5334,25 @@ struct TrainerEngine::Impl {
     int32_t offUiMenuStateMachine = 0x260;      // PlayerMenu.m_uiStateMachine
     int32_t offUiMenuClosedState = 0x28;        // PlayerMenu.ClosedState
     int32_t offUiStateMachineCurrentState = 0x10; // StackedStateMachine.<CurrentState>k__BackingField
+    // Game-side UI state model: ViewFrame.UserInterface -> UserInterfaceAPI.Menu ->
+    // PlayerMenuModel.IsOpen. This is the authoritative "any player menu / options /
+    // dialogue / container" flag maintained by PlayerMenu itself (covers screens that
+    // do not go through the PlayerViewState -> PlayerControllerView link).
+    bool uiModelResolved = false;
+    ULONGLONG uiModelLastResolveMs = 0;
+    uintptr_t uiUserInterfaceClass = 0;
+    uintptr_t uiMenuModelClass = 0;
+    int32_t offViewFrameUserInterface = 0x2B0; // ViewFrame.UserInterface
+    int32_t offUiUserInterfaceMenu = 0x18;     // UserInterfaceAPI.Menu
+    int32_t offUiMenuModelIsOpen = 0x1C;       // PlayerMenuModel.<IsOpen>k__BackingField
+    // Cinematic playback state: ViewFrame.CinematicTimeline -> CinematicTimelineAPI.
+    bool cinematicResolved = false;
+    ULONGLONG cinematicLastResolveMs = 0;
+    uintptr_t uiCinematicTimelineClass = 0;
+    int32_t offViewFrameCinematicTimeline = 0x100; // ViewFrame.CinematicTimeline
+    int32_t offCinematicRef = 0x40;                // CinematicTimelineAPI.CinematicRef
+    int32_t offIsNanoCinematic = 0x48;             // CinematicTimelineAPI.IsNanoCinematic
+    int32_t offVignettePlayingLocally = 0x49;      // CinematicTimelineAPI.VignettePlayingLocally
     // Read-only world map markers (vendors / quest NPCs / quest areas) from MapMarkersAggregator.
     bool mapMarkerResolved = false;
     ULONGLONG mapMarkerLastResolveMs = 0;
@@ -6101,6 +6121,20 @@ struct TrainerEngine::Impl {
         offUiMenuStateMachine = 0x260;
         offUiMenuClosedState = 0x28;
         offUiStateMachineCurrentState = 0x10;
+        uiModelResolved = false;
+        uiModelLastResolveMs = 0;
+        uiUserInterfaceClass = 0;
+        uiMenuModelClass = 0;
+        offViewFrameUserInterface = 0x2B0;
+        offUiUserInterfaceMenu = 0x18;
+        offUiMenuModelIsOpen = 0x1C;
+        cinematicResolved = false;
+        cinematicLastResolveMs = 0;
+        uiCinematicTimelineClass = 0;
+        offViewFrameCinematicTimeline = 0x100;
+        offCinematicRef = 0x40;
+        offIsNanoCinematic = 0x48;
+        offVignettePlayingLocally = 0x49;
         mapMarkerResolved = false;
         mapMarkerLastResolveMs = 0;
         mapMarkerBindingClass = 0;
@@ -8162,6 +8196,7 @@ struct TrainerEngine::Impl {
             return fail(WorldResolveFailure::PlayerLinkMismatch);
         }
         out.playersApi = playersApi;
+        out.viewFrame = viewFrame;
         const uint32_t localBit = 1u << (out.playerRef - 1);
         if ((activePlayers & predictedPlayers & localBit) == 0) {
             return fail(WorldResolveFailure::LocalBitMissing);
@@ -14158,7 +14193,99 @@ struct TrainerEngine::Impl {
         return true;
     }
 
+    bool EnsureUiStateModelResolved() {
+        if (uiModelResolved) return true;
+        const ULONGLONG now = GetTickCount64();
+        if (uiModelLastResolveMs != 0 && now - uiModelLastResolveMs < 1000) return false;
+        uiModelLastResolveMs = now;
+        if (!il2cpp.IsInitialized()) return false;
+        auto findCls = [this](const char* imageName, const char* ns, const char* name) -> uintptr_t {
+            uintptr_t c = il2cpp.FindClass(proc, imageName, ns, name);
+            if (c == 0) c = il2cpp.FindClass(proc, "", ns, name);
+            return c;
+        };
+        if (viewFrameClass == 0) {
+            viewFrameClass = findCls("__forsaken.dll", "Moon.TheLoop", "ViewFrame");
+        }
+        if (uiUserInterfaceClass == 0)
+            uiUserInterfaceClass = findCls("__forsaken.dll", "Moon.Ui", "UserInterfaceAPI");
+        if (uiMenuModelClass == 0)
+            uiMenuModelClass = findCls("__forsaken.dll", "Moon.Forsaken", "PlayerMenuModel");
+        if (viewFrameClass == 0 || uiUserInterfaceClass == 0 || uiMenuModelClass == 0) return false;
+        int32_t dyn = 0;
+        auto pick = [&](uintptr_t klass, const char* field, int32_t& target, int32_t lo, int32_t hi) {
+            if (il2cpp.GetFieldOffset(proc, klass, field, dyn, true) && dyn >= lo && dyn <= hi)
+                target = dyn;
+        };
+        pick(viewFrameClass, "UserInterface", offViewFrameUserInterface, 0x10, 0x1000);
+        pick(uiUserInterfaceClass, "Menu", offUiUserInterfaceMenu, 0x10, 0x200);
+        pick(uiMenuModelClass, "IsOpen", offUiMenuModelIsOpen, 0x10, 0x200);
+        uiModelResolved = true;
+        return true;
+    }
+
+    bool EnsureCinematicResolved() {
+        if (cinematicResolved) return true;
+        const ULONGLONG now = GetTickCount64();
+        if (cinematicLastResolveMs != 0 && now - cinematicLastResolveMs < 1000) return false;
+        cinematicLastResolveMs = now;
+        if (!il2cpp.IsInitialized()) return false;
+        auto findCls = [this](const char* imageName, const char* ns, const char* name) -> uintptr_t {
+            uintptr_t c = il2cpp.FindClass(proc, imageName, ns, name);
+            if (c == 0) c = il2cpp.FindClass(proc, "", ns, name);
+            return c;
+        };
+        if (viewFrameClass == 0)
+            viewFrameClass = findCls("__forsaken.dll", "Moon.TheLoop", "ViewFrame");
+        if (uiCinematicTimelineClass == 0)
+            uiCinematicTimelineClass = findCls("__forsaken.dll", "Moon.CinematicTimelineSystem", "CinematicTimelineAPI");
+        if (viewFrameClass == 0 || uiCinematicTimelineClass == 0) return false;
+        int32_t dyn = 0;
+        auto pick = [&](uintptr_t klass, const char* field, int32_t& target, int32_t lo, int32_t hi) {
+            if (il2cpp.GetFieldOffset(proc, klass, field, dyn, true) && dyn >= lo && dyn <= hi)
+                target = dyn;
+        };
+        pick(viewFrameClass, "CinematicTimeline", offViewFrameCinematicTimeline, 0x10, 0x1000);
+        pick(uiCinematicTimelineClass, "CinematicRef", offCinematicRef, 0x10, 0x200);
+        pick(uiCinematicTimelineClass, "IsNanoCinematic", offIsNanoCinematic, 0x10, 0x200);
+        pick(uiCinematicTimelineClass, "VignettePlayingLocally", offVignettePlayingLocally, 0x10, 0x200);
+        cinematicResolved = true;
+        return true;
+    }
+
+    bool ReadCinematicPlaying(const ActiveWorldContext& world) {
+        if (!world.viewFrame || !EnsureCinematicResolved()) return false;
+        uintptr_t api = 0;
+        if (!proc.ReadPointer(world.viewFrame + static_cast<size_t>(offViewFrameCinematicTimeline), api) ||
+            api < 0x10000 || !ProcessMemory::IsValidUserAddress(api)) return false;
+        uintptr_t cinRef = 0;
+        if (proc.ReadPointer(api + static_cast<size_t>(offCinematicRef), cinRef) && cinRef != 0)
+            return true;
+        uint8_t nano = 0, vignette = 0;
+        if (proc.Read<uint8_t>(api + static_cast<size_t>(offIsNanoCinematic), nano) && nano != 0)
+            return true;
+        if (proc.Read<uint8_t>(api + static_cast<size_t>(offVignettePlayingLocally), vignette) && vignette != 0)
+            return true;
+        return false;
+    }
+
     bool ReadPlayerMenuOpen(const ActiveWorldContext& world) {
+        // Prefer the game's own PlayerMenuModel.IsOpen flag (covers options, dialogue,
+        // container chests and every menu screen). Fall back to the view-state chain.
+        if (world.viewFrame && EnsureUiStateModelResolved()) {
+            uintptr_t ui = 0, model = 0;
+            auto validModelPtr = [](uintptr_t p) noexcept {
+                return p >= 0x10000 && ProcessMemory::IsValidUserAddress(p);
+            };
+            if (proc.ReadPointer(world.viewFrame + static_cast<size_t>(offViewFrameUserInterface), ui) &&
+                validModelPtr(ui) &&
+                proc.ReadPointer(ui + static_cast<size_t>(offUiUserInterfaceMenu), model) &&
+                validModelPtr(model)) {
+                uint8_t open = 0;
+                if (proc.Read<uint8_t>(model + static_cast<size_t>(offUiMenuModelIsOpen), open))
+                    return open != 0;
+            }
+        }
         const uintptr_t api = world.playersApi;
         if (!ProcessMemory::IsValidUserAddress(api) || !EnsureUiMenuResolved()) return false;
         auto validPtr = [](uintptr_t p) noexcept {
@@ -14388,6 +14515,7 @@ struct TrainerEngine::Impl {
 
     void ReadHeroSnapshot(const ActiveWorldContext& world, LiveSnapshot& out) {
         out.playerMenuOpen = ReadPlayerMenuOpen(world);
+        out.cinematicPlaying = ReadCinematicPlaying(world);
         {
             const ULONGLONG nowMs = GetTickCount64();
             if (lastMapMarkerScanMs == 0 || nowMs - lastMapMarkerScanMs >= 900) {

@@ -1340,10 +1340,11 @@ void RestorePreviousFocus() {
 // vendor, enchant, repair, crafting...) is open; restores it when closed.
 void SyncMenuVisibility() {
     if (!g.hwnd) return;
-    const bool hide = g.snap.inWorld && g.snap.playerMenuOpen;
+    const bool hide = g.snap.inWorld && (g.snap.playerMenuOpen || g.snap.cinematicPlaying);
     if (hide == g.menuHidden) return;
     g.menuHidden = hide;
-    slim::diag::Log(L"UI", L"player menu %ls -> overlay %ls", hide ? L"open" : L"closed",
+    slim::diag::Log(L"UI", L"menu=%d cinematic=%d -> overlay %ls",
+                    g.snap.playerMenuOpen ? 1 : 0, g.snap.cinematicPlaying ? 1 : 0,
                     hide ? L"hidden" : L"shown");
     if (hide) {
         g.mouseInside = false;
@@ -1353,8 +1354,10 @@ void SyncMenuVisibility() {
         ShowWindow(g.hwnd, SW_HIDE);
     } else {
         ShowWindow(g.hwnd, SW_SHOWNA);
-        SetWindowPos(g.hwnd, g.topmost ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
-                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        const BOOL posOk = SetWindowPos(g.hwnd, g.topmost ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
+                                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        slim::diag::Log(L"UI", L"show window topmost=%d ok=%d err=%lu", g.topmost ? 1 : 0,
+                        posOk ? 1 : 0, posOk ? 0UL : GetLastError());
         POINT pt{};
         RECT wr{};
         if (GetCursorPos(&pt) && GetWindowRect(g.hwnd, &wr) && PtInRect(&wr, pt)) {
@@ -1418,6 +1421,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                 static_cast<int>(g.snap.accessMode));
             }
             SyncMenuVisibility();
+            if (!g.menuHidden && g.topmost) {
+                static ULONGLONG lastTopmostMs = 0;
+                const ULONGLONG nowMs = GetTickCount64();
+                if (lastTopmostMs == 0 || nowMs - lastTopmostMs >= 1000) {
+                    lastTopmostMs = nowMs;
+                    SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                }
+            }
             SendSlimMerits(g.snap);
             if (g.snap.shortcutsRevision != g.lastShortcutsRev) {
                 g.lastShortcutsRev = g.snap.shortcutsRevision;
