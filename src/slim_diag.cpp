@@ -43,14 +43,17 @@ wchar_t g_sessionId[32]{};
 wchar_t g_logPath[MAX_PATH]{};
 wchar_t g_markerPath[MAX_PATH]{};
 
-bool g_abnormal = false;
-bool g_prompted = false;
-struct PrevSession {
+wchar_t g_pendingPath[MAX_PATH]{};
+bool g_pendingActive = false;
+bool g_newAbnormal = false;
+struct PendingInfo {
     std::wstring session;
     std::wstring logPath;
     std::wstring started;
     std::wstring version;
-} g_prev;
+    std::wstring commit;
+    std::wstring zipPath;
+} g_pending;
 
 // Crash-safe copy of recent lines; written without heap allocation.
 wchar_t g_ring[kRingSlots][kRingLineChars]{};
@@ -144,6 +147,16 @@ std::string ToUtf8(const std::wstring& s) {
     std::string out(static_cast<size_t>(n), '\0');
     WideCharToMultiByte(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n, nullptr, nullptr);
     return out;
+}
+
+void SavePending(const PendingInfo& p) {
+    if (!g_pendingPath[0]) return;
+    wchar_t text[4096]{};
+    _snwprintf_s(text, 4096, _TRUNCATE,
+                 L"session=%ls\r\nstarted=%ls\r\nlog=%ls\r\nversion=%ls\r\ncommit=%ls\r\nzip=%ls\r\n",
+                 p.session.c_str(), p.started.c_str(), p.logPath.c_str(), p.version.c_str(),
+                 p.commit.c_str(), p.zipPath.c_str());
+    WriteTextFile(g_pendingPath, text);
 }
 
 void RotateOldLogs() {
@@ -612,21 +625,51 @@ void Init(HINSTANCE) {
         wcscpy_s(g_logsDir, MAX_PATH, L".");
     }
 
-    // Previous run marker?
     JoinPath(g_markerPath, MAX_PATH, g_logsDir, L"running.flag");
+    JoinPath(g_pendingPath, MAX_PATH, g_logsDir, L"pending_abnormal.txt");
+
+    // A pending abnormal-exit report persists across launches with the same
+    // version; when the app version changes (new release) it resets itself.
+    std::wstring resetOldVersion;
+    {
+        std::wstring pt;
+        if (ReadWholeText(g_pendingPath, pt) && !pt.empty()) {
+            PendingInfo pi;
+            pi.session = GetLineValue(pt, L"session");
+            pi.started = GetLineValue(pt, L"started");
+            pi.logPath = GetLineValue(pt, L"log");
+            pi.version = GetLineValue(pt, L"version");
+            pi.commit = GetLineValue(pt, L"commit");
+            pi.zipPath = GetLineValue(pt, L"zip");
+            if (!pi.session.empty() && pi.version == kVersion) {
+                g_pendingActive = true;
+                g_pending = pi;
+            } else if (!pi.session.empty()) {
+                resetOldVersion = pi.version;
+                DeleteFileW(g_pendingPath);
+            }
+        }
+    }
+
+    // Previous run marker -> a fresh abnormal exit took place just now.
     std::wstring markerText;
     if (ReadWholeText(g_markerPath, markerText) && !markerText.empty()) {
-        g_abnormal = true;
-        g_prev.session = GetLineValue(markerText, L"session");
-        g_prev.started = GetLineValue(markerText, L"started");
-        g_prev.version = GetLineValue(markerText, L"version");
-        g_prev.logPath = GetLineValue(markerText, L"log");
-        if (g_prev.session.empty()) {
+        PendingInfo pi;
+        pi.session = GetLineValue(markerText, L"session");
+        pi.started = GetLineValue(markerText, L"started");
+        pi.version = GetLineValue(markerText, L"version");
+        pi.logPath = GetLineValue(markerText, L"log");
+        if (pi.session.empty()) {
             wchar_t tmp[32]{};
             FormatLocalTime(tmp, 32, true, false);
-            g_prev.session = tmp;
+            pi.session = tmp;
         }
+        if (pi.version.empty()) pi.version = kVersion;
+        g_pending = pi;
+        g_pendingActive = true;
+        g_newAbnormal = true;
         DeleteFileW(g_markerPath);
+        SavePending(g_pending);
     }
 
     RotateOldLogs();
@@ -676,9 +719,17 @@ void Init(HINSTANCE) {
     g_initialized = true;
     Log(L"APP", L"===== NRFW Slim v%ls start (commit %hs, pid %lu) =====", kVersion,
         NRFW_BUILD_GIT_SHA, GetCurrentProcessId());
-    if (g_abnormal) {
-        Log(L"APP", L"previous session %ls (%ls) ended abnormally; log=%ls", g_prev.session.c_str(),
-            g_prev.version.c_str(), g_prev.logPath.c_str());
+    if (g_newAbnormal) {
+        Log(L"APP", L"previous session %ls (%ls) ended abnormally; log=%ls", g_pending.session.c_str(),
+            g_pending.version.c_str(), g_pending.logPath.c_str());
+    }
+    if (g_pendingActive) {
+        Log(L"DIAG", L"pending abnormal report kept: session=%ls version=%ls zip=%ls",
+            g_pending.session.c_str(), g_pending.version.c_str(), g_pending.zipPath.c_str());
+    }
+    if (!resetOldVersion.empty()) {
+        Log(L"DIAG", L"pending abnormal report reset: app version changed %ls -> %ls",
+            resetOldVersion.c_str(), kVersion);
     }
     Log(L"APP", L"logs dir: %ls veh=%p", g_logsDir, vehHandle);
 }
@@ -696,22 +747,17 @@ void Shutdown() {
     DeleteFileW(g_markerPath);
 }
 
-void NotifyWindowReady(HWND hwnd) {
-    if (!g_initialized || !g_abnormal || g_prompted) return;
-    g_prompted = true;
-
-    wchar_t stamp[32]{};
-    FormatLocalTime(stamp, 32, true, false);
-    const std::wstring crashBase = std::wstring(L"crash_") + g_prev.session;
-    const std::wstring prevLog = !g_prev.logPath.empty()
-        ? g_prev.logPath
-        : (std::wstring(g_logsDir) + L"\\session_" + g_prev.session + L".log");
+bool BuildRecoveryPackage(const PendingInfo& info, std::wstring& zipOut) {
+    zipOut.clear();
+    const std::wstring crashBase = std::wstring(L"crash_") + info.session;
+    const std::wstring prevLog = !info.logPath.empty()
+        ? info.logPath
+        : (std::wstring(g_logsDir) + L"\\session_" + info.session + L".log");
     const std::wstring crashTxt = std::wstring(g_logsDir) + L"\\" + crashBase + L".txt";
     const std::wstring crashDmp = std::wstring(g_logsDir) + L"\\" + crashBase + L".dmp";
-    bool hasCrashTxt = GetFileAttributesW(crashTxt.c_str()) != INVALID_FILE_ATTRIBUTES;
-    bool hasCrashDmp = GetFileAttributesW(crashDmp.c_str()) != INVALID_FILE_ATTRIBUTES;
+    const bool hasCrashTxt = GetFileAttributesW(crashTxt.c_str()) != INVALID_FILE_ATTRIBUTES;
+    const bool hasCrashDmp = GetFileAttributesW(crashDmp.c_str()) != INVALID_FILE_ATTRIBUTES;
 
-    // Build package on the Desktop (fallback: logs folder).
     wchar_t desktop[MAX_PATH]{};
     if (SHGetFolderPathW(nullptr, CSIDL_DESKTOPDIRECTORY, nullptr, SHGFP_TYPE_CURRENT, desktop) != S_OK ||
         !desktop[0]) {
@@ -723,7 +769,7 @@ void NotifyWindowReady(HWND hwnd) {
         }
     }
     wchar_t zipName[96]{};
-    _snwprintf_s(zipName, 96, _TRUNCATE, L"NRFW_异常日志_%ls.zip", g_prev.session.c_str());
+    _snwprintf_s(zipName, 96, _TRUNCATE, L"NRFW_异常日志_%ls.zip", info.session.c_str());
     wchar_t zipPath[MAX_PATH]{};
     JoinPath(zipPath, MAX_PATH, desktop, zipName);
 
@@ -740,47 +786,63 @@ void NotifyWindowReady(HWND hwnd) {
                  L"  crash_%ls.dmp    崩溃转储（可用同一版本程序配合调试工具分析）%ls\r\n"
                  L"  system.txt       系统信息（版本、屏幕、DPI、内存）\r\n"
                  L"  config.json      修改器设置（仅开关与窗口位置，不含任何账号或存档数据）\r\n",
-                 g_prev.version.empty() ? L"unknown" : g_prev.version.c_str(),
-                 g_prev.started.empty() ? L"unknown" : g_prev.started.c_str(),
-                 g_prev.session.c_str(), g_prev.session.c_str(), hasCrashTxt ? L"（存在）" : L"（未生成）",
-                 g_prev.session.c_str(), hasCrashDmp ? L"（存在）" : L"（未生成）");
+                 info.version.empty() ? L"unknown" : info.version.c_str(),
+                 info.started.empty() ? L"unknown" : info.started.c_str(),
+                 info.session.c_str(), info.session.c_str(), hasCrashTxt ? L"（存在）" : L"（未生成）",
+                 info.session.c_str(), hasCrashDmp ? L"（存在）" : L"（未生成）");
     AppendUtf8Text(items, "00_请先读我.txt", readme);
-    const std::string sessLogName = "session_" + ToUtf8(g_prev.session) + ".log";
+    const std::string sessLogName = "session_" + ToUtf8(info.session) + ".log";
     AppendFileIfExists(items, sessLogName, prevLog);
     if (hasCrashTxt) AppendFileIfExists(items, ToUtf8(crashBase) + ".txt", crashTxt);
     if (hasCrashDmp) AppendFileIfExists(items, ToUtf8(crashBase) + ".dmp", crashDmp);
     AppendUtf8Text(items, "system.txt", BuildSystemInfo());
     AppendFileIfExists(items, "config.json", std::wstring(g_baseDir) + L"\\slim_config.json");
 
-    bool zipOk = WriteStoredZip(zipPath, items);
-    std::wstring shownPath = zipOk ? std::wstring(zipPath)
-                                   : (std::wstring(g_logsDir) + L"\\session_" + g_prev.session + L".log");
+    const bool ok = WriteStoredZip(zipPath, items);
+    if (ok) zipOut = zipPath;
     Log(L"DIAG", L"recovery package %ls -> %ls (crashTxt=%d crashDmp=%d entries=%zu)",
-        zipOk ? L"created" : L"failed", shownPath.c_str(), hasCrashTxt ? 1 : 0, hasCrashDmp ? 1 : 0,
+        ok ? L"created" : L"failed", ok ? zipPath : L"-", hasCrashTxt ? 1 : 0, hasCrashDmp ? 1 : 0,
         items.size());
+    return ok;
+}
 
-    const bool copied = CopyToClipboard(hwnd, shownPath);
-    wchar_t text[1600]{};
-    _snwprintf_s(text, 1600, _TRUNCATE,
-                 L"检测到上次运行未正常退出。\n\n"
-                 L"%ls\n%ls\n\n"
-                 L"%ls\n如需反馈，请把这个文件发给社区（群聊或帖子），并说明当时正在做什么。\n\n"
-                 L"是否打开所在文件夹？",
-                 zipOk ? L"诊断日志包已生成到桌面：" : L"日志打包失败，已保留原始日志：",
-                 shownPath.c_str(),
-                 copied ? L"路径已复制到剪贴板。" : L"");
-    const int r = MessageBoxW(hwnd, text, L"NRFW 精简版 · 上次异常退出",
-                              MB_ICONWARNING | MB_YESNO | MB_SETFOREGROUND);
-    if (r == IDYES) {
-        if (zipOk) {
-            wchar_t args[MAX_PATH + 32]{};
-            _snwprintf_s(args, MAX_PATH + 32, _TRUNCATE, L"/select,\"%ls\"", zipPath);
-            ShellExecuteW(nullptr, L"open", L"explorer.exe", args, nullptr, SW_SHOWNORMAL);
-        } else {
-            ShellExecuteW(nullptr, L"open", g_logsDir, nullptr, nullptr, SW_SHOWNORMAL);
+void NotifyWindowReady(HWND) {
+    if (!g_initialized || !g_pendingActive) return;
+    std::wstring zip;
+    if (BuildRecoveryPackage(g_pending, zip)) g_pending.zipPath = zip;
+    SavePending(g_pending);
+}
+
+bool HasPendingReport() {
+    return g_pendingActive;
+}
+
+void OpenPendingReportAndReset(HWND owner) {
+    if (!g_pendingActive) return;
+    std::wstring zip = g_pending.zipPath;
+    if (zip.empty() || GetFileAttributesW(zip.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        std::wstring built;
+        if (BuildRecoveryPackage(g_pending, built)) {
+            g_pending.zipPath = built;
+            zip = built;
+            SavePending(g_pending);
         }
     }
-    g_abnormal = false;
+    const bool hasZip = !zip.empty() && GetFileAttributesW(zip.c_str()) != INVALID_FILE_ATTRIBUTES;
+    const std::wstring shown = hasZip ? zip
+                                      : (std::wstring(g_logsDir) + L"\\session_" + g_pending.session + L".log");
+    CopyToClipboard(owner, shown);
+    if (hasZip) {
+        wchar_t args[MAX_PATH + 32]{};
+        _snwprintf_s(args, MAX_PATH + 32, _TRUNCATE, L"/select,\"%ls\"", zip.c_str());
+        ShellExecuteW(nullptr, L"open", L"explorer.exe", args, nullptr, SW_SHOWNORMAL);
+    } else {
+        ShellExecuteW(nullptr, L"open", g_logsDir, nullptr, nullptr, SW_SHOWNORMAL);
+    }
+    Log(L"DIAG", L"pending abnormal report reset by user (target=%ls)", shown.c_str());
+    DeleteFileW(g_pendingPath);
+    g_pendingActive = false;
+    g_pending = PendingInfo{};
 }
 
 } // namespace nrfw::slim::diag

@@ -27,6 +27,7 @@
 
 #include <windows.h>
 #include <windowsx.h>
+#include <shellapi.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -92,10 +93,15 @@ constexpr COLORREF kSwitchOff  = RGB(0x3A, 0x39, 0x3B); // switch track (off)
 constexpr COLORREF kSwitchKnob = RGB(0xFF, 0xFF, 0xFF); // square switch knob
 constexpr COLORREF kRadarWell  = RGB(0x20, 0x1E, 0x20); // translucent settings plate
 constexpr COLORREF kFinleyGold = RGB(0xFF, 0xE2, 0x3D); // Finley message / minimap star
-constexpr ULONGLONG kMsgRotateMs = 30000; // message strip alternates every 30 s
+constexpr COLORREF kSimLinkCol = RGB(0x76, 0xE7, 0xCE); // clickable simulator link message
+constexpr COLORREF kPendingCol = RGB(0xFF, 0x8C, 0x42); // clickable abnormal-log reminder
+constexpr ULONGLONG kMsgRotateMs = 30000; // message strip slot length (30 s)
+constexpr const wchar_t* kSimulatorUrl = L"https://yeci-crypto.github.io/nrftw-simulator/";
 
 enum HitId : int {
     H_NONE = 0,
+    H_MSG_SIM,       // message strip: open simulator URL
+    H_MSG_ABNORMAL,  // message strip: open pending crash package and reset it
     H_PIN,       // 4 o'clock: pin / unpin
     H_MAPCFG,    // 5 o'clock: minimap marker config panel
     H_LIST,      // 6 o'clock: shortcut message list panel
@@ -190,6 +196,7 @@ struct App {
     uint64_t weatherAppliedRev = 0;
     uint64_t timeAppliedRev = 0;
     ULONGLONG startTickMs = 0; // reference tick for the 30 s message-strip rotation
+    bool launchHadPending = false; // schedule includes 3 abnormal-log slots this launch
 };
 
 App g;
@@ -955,8 +962,10 @@ void DrawMinimapUi(HDC dc, const Layout& L) {
         AddHit(H_CLOSE, L.closeBtn, 0, true);
     }
 
-    // Message strip below the minimap alternates every 30 s between the latest
-    // message (transient feedback / auto-update status) and Finley's location.
+    // Message strip below the minimap: 30 s slots. The first three cycles each
+    // launch include the clickable simulator link and (when a previous abnormal
+    // exit is pending) the clickable abnormal-log reminder; afterwards the strip
+    // keeps alternating between the latest message and Finley's location.
     const auto upd = slim::AutoUpdateGetStatus();
     const bool hasAction = !g.snap.lastActionMessage.empty();
     const std::wstring msgText = hasAction ? g.snap.lastActionMessage : upd.message;
@@ -964,22 +973,54 @@ void DrawMinimapUi(HDC dc, const Layout& L) {
                                       : (upd.isError ? kTextAlert : kAccent);
     const std::wstring finText = FinleyLocationText();
     const ULONGLONG elapsed = g.startTickMs ? (GetTickCount64() - g.startTickMs) : 0;
-    const bool finleyPage = ((elapsed / kMsgRotateMs) % 2ULL) == 1ULL;
+    const int slot = static_cast<int>((elapsed / kMsgRotateMs) % 100000ULL);
+
+    int kinds[4] = {0, 1, 0, 0}; // 0 latest message, 1 Finley, 2 simulator, 3 abnormal log
+    int kindCount = 2;
+    kinds[kindCount++] = 2;
+    if (g.launchHadPending) kinds[kindCount++] = 3;
+    int wantKind = slot % 2;
+    if (kindCount > 2 && slot < kindCount * 3) wantKind = kinds[slot % kindCount];
+
     std::wstring stripText;
     COLORREF col = msgCol;
-    if (finleyPage && !finText.empty()) {
-        stripText = finText;
-        col = kFinleyGold;
-    } else if (!msgText.empty()) {
+    int clickHit = H_NONE;
+    auto resolve = [&](int kind) -> bool {
+        if (kind == 2) {
+            stripText = L"模拟器在线版 · 点击打开";
+            col = IsHover(H_MSG_SIM, 0) ? RGB(0xFF, 0xFF, 0xFF) : kSimLinkCol;
+            clickHit = H_MSG_SIM;
+            return true;
+        }
+        if (kind == 3) {
+            if (!slim::diag::HasPendingReport()) return false;
+            stripText = L"上次异常退出 · 点击查看日志包并复位";
+            col = IsHover(H_MSG_ABNORMAL, 0) ? RGB(0xFF, 0xFF, 0xFF) : kPendingCol;
+            clickHit = H_MSG_ABNORMAL;
+            return true;
+        }
+        if (kind == 1) {
+            if (finText.empty()) return false;
+            stripText = finText;
+            col = kFinleyGold;
+            clickHit = H_NONE;
+            return true;
+        }
+        if (msgText.empty()) return false;
         stripText = msgText;
         col = msgCol;
-    } else if (!finText.empty()) {
-        stripText = finText;
-        col = kFinleyGold;
+        clickHit = H_NONE;
+        return true;
+    };
+    if (!resolve(wantKind)) {
+        clickHit = H_NONE;
+        col = msgCol;
+        if (!resolve(0)) resolve(1);
     }
     if (!stripText.empty()) {
         RECT trc{L.msg.left + S(10), L.msg.top + S(2), L.msg.right - S(10), L.msg.bottom + S(2)};
         DrawTextShadowed(dc, stripText, trc, g.fSmall, col, DT_CENTER | DT_END_ELLIPSIS);
+        if (clickHit != H_NONE) AddHit(clickHit, trc, 0, true);
     }
 }
 
@@ -1118,7 +1159,17 @@ void Activate(int id, int arg) {
     if (!g.engine) return;
     slim::diag::Log(L"UI", L"activate id=%d arg=%d", id, arg);
     const auto snap = g.engine->GetSnapshot();
-    if (id == H_LIST) {
+    if (id == H_MSG_SIM) {
+        slim::diag::Log(L"UI", L"open simulator link: %ls", kSimulatorUrl);
+        ShellExecuteW(nullptr, L"open", kSimulatorUrl, nullptr, nullptr, SW_SHOWNORMAL);
+        InvalidateRect(g.hwnd, nullptr, FALSE);
+        return;
+    } else if (id == H_MSG_ABNORMAL) {
+        slim::diag::Log(L"UI", L"open pending abnormal report and reset");
+        slim::diag::OpenPendingReportAndReset(g.hwnd);
+        InvalidateRect(g.hwnd, nullptr, FALSE);
+        return;
+    } else if (id == H_LIST) {
         const bool open = !g.showList;
         g.showList = open;
         if (open) { g.showSettings = false; g.showMapCfg = false; }
@@ -1513,6 +1564,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     UpdateWindow(hwnd);
     slim::diag::NotifyWindowReady(hwnd);
+    g.launchHadPending = slim::diag::HasPendingReport();
     slim::AutoUpdateStart(hwnd);
 
     MSG msg{};

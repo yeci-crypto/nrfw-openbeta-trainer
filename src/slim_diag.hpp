@@ -24,9 +24,17 @@ void Shutdown();
 // Thread-safe line logger. `tag` is a short category such as L"UI" / L"ENGINE".
 void Log(const wchar_t* tag, const wchar_t* fmt, ...);
 
-// After the main window exists: if the previous run ended abnormally, packages
-// the previous session's logs + crash report + system info into a ZIP on the
-// Desktop, copies its path to the clipboard and prompts the user once.
+// After the main window exists: if there is a pending abnormal-exit report,
+// (re)builds the recovery ZIP on the Desktop. No modal dialog is shown; the
+// message strip rotates the clickable notice three times per launch instead.
 void NotifyWindowReady(HWND hwnd);
+
+// True while an abnormal-exit report is pending (persists across launches with
+// the same version; automatically cleared when the app version changes).
+bool HasPendingReport();
+
+// Opens the pending recovery ZIP folder, copies its path to the clipboard and
+// clears the pending state (the user has seen / taken the log package).
+void OpenPendingReportAndReset(HWND owner);
 
 } // namespace nrfw::slim::diag
