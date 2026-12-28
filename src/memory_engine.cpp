@@ -5333,6 +5333,26 @@ struct TrainerEngine::Impl {
     int32_t offUiMenuStateMachine = 0x260;      // PlayerMenu.m_uiStateMachine
     int32_t offUiMenuClosedState = 0x28;        // PlayerMenu.ClosedState
     int32_t offUiStateMachineCurrentState = 0x10; // StackedStateMachine.<CurrentState>k__BackingField
+    // Read-only world map markers (vendors / quest NPCs / quest areas) from MapMarkersAggregator.
+    bool mapMarkerResolved = false;
+    ULONGLONG mapMarkerLastResolveMs = 0;
+    uintptr_t mapMarkerBindingClass = 0;
+    uintptr_t mapMarkerDataClass = 0;
+    uintptr_t mapMarkerLocalizedClass = 0;
+    int32_t offSvbMapMarkers = 0x80;          // SessionViewBinding.m_mapMarkersAggregator
+    int32_t offMarkerPosition = 0x10;         // MapMarkerData.Position (Vector3 float)
+    int32_t offMarkerLocalizedName = 0x40;    // MapMarkerData.LocalizedName
+    int32_t offMarkerName = 0x50;             // MapMarkerData.Name
+    int32_t offMarkerHidden = 0xB9;           // MapMarkerData.Hidden
+    int32_t offMarkerShowCircle = 0xBD;       // MapMarkerData.ShowCircle
+    int32_t offMarkerCircleRadius = 0xC0;     // MapMarkerData.CircleRadius (float meters)
+    int32_t offMsgId = 0x18;                  // LocalizedMessage.Id
+    int32_t offMsgEnglish = 0x28;             // LocalizedMessage.English
+    int32_t offMsgChinese = 0x60;             // LocalizedMessage.SimplifiedChinese
+    SharedMapMarkerList cachedMapMarkers{};
+    uint64_t mapMarkersRevision = 0;
+    uint64_t lastMapMarkersHash = 0;
+    ULONGLONG lastMapMarkerScanMs = 0;
     int32_t offAttrCerimCoreCurrency = 0;
     int32_t minAttrCompStride = 0;
     bool attrFieldResolved = false;
@@ -6081,6 +6101,25 @@ struct TrainerEngine::Impl {
         offUiMenuStateMachine = 0x260;
         offUiMenuClosedState = 0x28;
         offUiStateMachineCurrentState = 0x10;
+        mapMarkerResolved = false;
+        mapMarkerLastResolveMs = 0;
+        mapMarkerBindingClass = 0;
+        mapMarkerDataClass = 0;
+        mapMarkerLocalizedClass = 0;
+        offSvbMapMarkers = 0x80;
+        offMarkerPosition = 0x10;
+        offMarkerLocalizedName = 0x40;
+        offMarkerName = 0x50;
+        offMarkerHidden = 0xB9;
+        offMarkerShowCircle = 0xBD;
+        offMarkerCircleRadius = 0xC0;
+        offMsgId = 0x18;
+        offMsgEnglish = 0x28;
+        offMsgChinese = 0x60;
+        cachedMapMarkers.reset();
+        ++mapMarkersRevision;
+        lastMapMarkersHash = 0;
+        lastMapMarkerScanMs = 0;
         offAttrCerimCoreCurrency = 0;
         offAttrPurchasedCores = -1;
         minAttrCompStride = 0;
@@ -14161,8 +14200,203 @@ struct TrainerEngine::Impl {
         return false;
     }
 
+    // ---- Read-only world map markers (MapMarkersAggregator) ----
+    // SessionViewBinding static instance -> m_mapMarkersAggregator -> MapMarkers:
+    // a Dictionary<source, Dictionary<key, MapMarkerData>>. Values are inline
+    // structs; entry stride and field offsets are resolved by field name where possible.
+    bool EnsureMapMarkerResolved() {
+        if (mapMarkerResolved) return true;
+        const ULONGLONG now = GetTickCount64();
+        if (mapMarkerLastResolveMs != 0 && now - mapMarkerLastResolveMs < 1000) return false;
+        mapMarkerLastResolveMs = now;
+        if (!il2cpp.IsInitialized()) return false;
+        auto findCls = [this](const char* imageName, const char* ns, const char* name) -> uintptr_t {
+            uintptr_t c = il2cpp.FindClass(proc, imageName, ns, name);
+            if (c == 0) c = il2cpp.FindClass(proc, "", ns, name);
+            return c;
+        };
+        if (mapMarkerBindingClass == 0)
+            mapMarkerBindingClass = findCls("__forsaken.dll", "frameworks.session", "SessionViewBinding");
+        if (mapMarkerDataClass == 0)
+            mapMarkerDataClass = findCls("__forsaken.dll", "Moon.Forsaken", "MapMarkerData");
+        if (mapMarkerLocalizedClass == 0)
+            mapMarkerLocalizedClass = findCls("__forsaken.dll", "Moon.Forsaken", "LocalizedMessage");
+        if (mapMarkerBindingClass == 0 || mapMarkerDataClass == 0 || mapMarkerLocalizedClass == 0)
+            return false;
+        int32_t dyn = 0;
+        auto pick = [&](uintptr_t klass, const char* field, int32_t& target, int32_t lo, int32_t hi) {
+            if (il2cpp.GetFieldOffset(proc, klass, field, dyn, true) && dyn >= lo && dyn <= hi)
+                target = dyn;
+        };
+        pick(mapMarkerBindingClass, "m_mapMarkersAggregator", offSvbMapMarkers, 0x10, 0x400);
+        pick(mapMarkerDataClass, "Position", offMarkerPosition, 0x0, 0x80);
+        pick(mapMarkerDataClass, "LocalizedName", offMarkerLocalizedName, 0x0, 0xC0);
+        pick(mapMarkerDataClass, "Name", offMarkerName, 0x0, 0xC0);
+        pick(mapMarkerDataClass, "Hidden", offMarkerHidden, 0x0, 0xD0);
+        pick(mapMarkerDataClass, "ShowCircle", offMarkerShowCircle, 0x0, 0xD0);
+        pick(mapMarkerDataClass, "CircleRadius", offMarkerCircleRadius, 0x0, 0xD0);
+        pick(mapMarkerLocalizedClass, "Id", offMsgId, 0x10, 0xA0);
+        pick(mapMarkerLocalizedClass, "English", offMsgEnglish, 0x10, 0xA0);
+        pick(mapMarkerLocalizedClass, "SimplifiedChinese", offMsgChinese, 0x10, 0xA0);
+        mapMarkerResolved = true;
+        return true;
+    }
+
+    bool ReadManagedString(uintptr_t ptr, std::wstring& out) const {
+        out.clear();
+        if (!ProcessMemory::IsValidUserAddress(ptr)) return false;
+        int32_t len = 0;
+        if (!proc.Read<int32_t>(ptr + 0x10, len) || len <= 0 || len > 128) return false;
+        std::wstring tmp(static_cast<size_t>(len), L'\0');
+        if (!proc.ReadBytes(ptr + 0x14, tmp.data(), static_cast<size_t>(len) * sizeof(wchar_t))) return false;
+        out = std::move(tmp);
+        return true;
+    }
+
+    static MapMarkerKind ClassifyMapMarker(const std::string& id, bool showCircle) {
+        if (showCircle) return MapMarkerKind::Area;
+        if (id.find("bounties.") != std::string::npos) return MapMarkerKind::Area;
+        if (id.find("vendors.") != std::string::npos || id.find("vendor.") != std::string::npos)
+            return MapMarkerKind::Vendor;
+        if (id.find("activities.npc.") != std::string::npos || id.find(".npc.") != std::string::npos)
+            return MapMarkerKind::Npc;
+        if (id.find("quest") != std::string::npos) return MapMarkerKind::Quest;
+        return MapMarkerKind::Unknown;
+    }
+
+    void RefreshMapMarkers() {
+        auto list = std::make_shared<std::vector<MapMarkerSnapshot>>();
+        do {
+            if (!EnsureMapMarkerResolved()) break;
+            uintptr_t sf = 0, binding = 0, aggregator = 0, outer = 0;
+            if (!il2cpp.GetStaticFields(proc, mapMarkerBindingClass, sf) ||
+                !ProcessMemory::IsValidUserAddress(sf)) break;
+            if (!proc.ReadPointer(sf, binding) || !ProcessMemory::IsValidUserAddress(binding)) break;
+            if (!proc.ReadPointer(binding + static_cast<size_t>(offSvbMapMarkers), aggregator) ||
+                !ProcessMemory::IsValidUserAddress(aggregator)) break;
+            if (!proc.ReadPointer(aggregator + 0x20, outer) || !ProcessMemory::IsValidUserAddress(outer)) break;
+            int32_t outerCount = 0, outerLen = 0;
+            uintptr_t outerEntries = 0;
+            if (!proc.Read<int32_t>(outer + 0x20, outerCount) || outerCount <= 0 || outerCount > 256) break;
+            if (!proc.ReadPointer(outer + 0x18, outerEntries) ||
+                !ProcessMemory::IsValidUserAddress(outerEntries)) break;
+            if (!proc.Read<int32_t>(outerEntries + 0x18, outerLen) || outerLen <= 0 || outerLen > 2048) break;
+            const int32_t outerSlots = std::min(outerLen, 256);
+            std::vector<uint8_t> outerRaw(static_cast<size_t>(outerSlots) * 0x18);
+            if (!proc.ReadBytes(outerEntries + 0x20, outerRaw.data(), outerRaw.size())) break;
+
+            constexpr size_t kInnerStride = 0xD8; // hashCode+next(8) + MapMarkerData inline
+            constexpr size_t kInnerValueRel = 8;  // struct field offsets are relative to entry+8
+            for (int32_t oi = 0; oi < outerSlots; ++oi) {
+                uintptr_t innerDict = 0;
+                std::memcpy(&innerDict, outerRaw.data() + static_cast<size_t>(oi) * 0x18 + 0x10, 8);
+                if (!ProcessMemory::IsValidUserAddress(innerDict)) continue;
+                int32_t innerCount = 0, innerLen = 0;
+                uintptr_t innerEntries = 0;
+                if (!proc.Read<int32_t>(innerDict + 0x20, innerCount) || innerCount <= 0 || innerCount > 256) continue;
+                if (!proc.ReadPointer(innerDict + 0x18, innerEntries) ||
+                    !ProcessMemory::IsValidUserAddress(innerEntries)) continue;
+                if (!proc.Read<int32_t>(innerEntries + 0x18, innerLen) || innerLen <= 0 || innerLen > 512) continue;
+                const int32_t slots = std::min(innerLen, 128);
+                std::vector<uint8_t> raw(static_cast<size_t>(slots) * kInnerStride);
+                if (!proc.ReadBytes(innerEntries + 0x20, raw.data(), raw.size())) continue;
+                for (int32_t j = 0; j < slots; ++j) {
+                    const uint8_t* base = raw.data() + static_cast<size_t>(j) * kInnerStride + kInnerValueRel;
+                    const int32_t hash = *reinterpret_cast<const int32_t*>(base - 8);
+                    const int32_t next = *reinterpret_cast<const int32_t*>(base - 4);
+                    if (hash < 0 && next == -1) continue; // free slot
+                    if (base[offMarkerHidden] != 0) continue;
+                    float pos[3] = {0, 0, 0};
+                    std::memcpy(pos, base + offMarkerPosition, sizeof(pos));
+                    if (!std::isfinite(pos[0]) || !std::isfinite(pos[2])) continue;
+                    if (pos[0] == 0.0f && pos[2] == 0.0f) continue;
+                    uintptr_t lm = 0;
+                    std::memcpy(&lm, base + offMarkerLocalizedName, 8);
+                    if (!ProcessMemory::IsValidUserAddress(lm)) continue;
+                    uintptr_t idPtr = 0;
+                    if (!proc.ReadPointer(lm + static_cast<size_t>(offMsgId), idPtr) ||
+                        !ProcessMemory::IsValidUserAddress(idPtr)) continue;
+                    std::wstring idW;
+                    if (!ReadManagedString(idPtr, idW) || idW.empty() || idW.size() > 120) continue;
+                    for (wchar_t ch : idW) {
+                        if (ch < 0x20 || ch > 0x7E) { idW.clear(); break; }
+                    }
+                    if (idW.empty()) continue;
+                    std::string id;
+                    id.reserve(idW.size());
+                    for (wchar_t ch : idW) id.push_back(static_cast<char>(ch));
+                    const bool showCircle = base[offMarkerShowCircle] != 0;
+                    MapMarkerKind kind = ClassifyMapMarker(id, showCircle);
+                    if (kind == MapMarkerKind::Unknown) continue;
+                    float radius = 0.0f;
+                    std::memcpy(&radius, base + offMarkerCircleRadius, sizeof(radius));
+                    if (!std::isfinite(radius) || radius < 0.0f || radius > 5000.0f) radius = 0.0f;
+                    MapMarkerSnapshot mk{};
+                    mk.kind = kind;
+                    mk.x = pos[0];
+                    mk.z = pos[2];
+                    mk.showCircle = showCircle;
+                    mk.radius = kind == MapMarkerKind::Area ? (radius > 0.0f ? radius : 15.0f) : 0.0f;
+                    mk.id = std::move(id);
+                    uintptr_t zhPtr = 0, enPtr = 0;
+                    if (proc.ReadPointer(lm + static_cast<size_t>(offMsgChinese), zhPtr) &&
+                        ProcessMemory::IsValidUserAddress(zhPtr)) {
+                        ReadManagedString(zhPtr, mk.nameZh);
+                    }
+                    if (proc.ReadPointer(lm + static_cast<size_t>(offMsgEnglish), enPtr) &&
+                        ProcessMemory::IsValidUserAddress(enPtr)) {
+                        ReadManagedString(enPtr, mk.nameEn);
+                    }
+                    if (mk.nameZh.empty()) mk.nameZh = mk.nameEn;
+                    if (mk.nameZh.empty() && (mk.kind == MapMarkerKind::Vendor || mk.kind == MapMarkerKind::Npc))
+                        continue;
+                    // Skip exact duplicates (same id and position) that can appear in multiple sources.
+                    bool dup = false;
+                    for (const auto& prev : *list) {
+                        if (prev.id == mk.id && std::fabs(prev.x - mk.x) < 0.05f && std::fabs(prev.z - mk.z) < 0.05f) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (dup) continue;
+                    list->push_back(std::move(mk));
+                }
+            }
+        } while (false);
+
+        // Cheap content hash to avoid pointless snapshot churn.
+        uint64_t h = 1469598103934665603ULL;
+        auto mix = [&h](const void* p, size_t n) {
+            const auto* b = static_cast<const uint8_t*>(p);
+            for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 1099511628211ULL; }
+        };
+        for (const auto& mk : *list) {
+            mix(&mk.kind, 1);
+            mix(&mk.x, sizeof(mk.x));
+            mix(&mk.z, sizeof(mk.z));
+            mix(&mk.radius, sizeof(mk.radius));
+            mix(mk.nameZh.data(), mk.nameZh.size() * sizeof(wchar_t));
+        }
+        if (h != lastMapMarkersHash) {
+            lastMapMarkersHash = h;
+            cachedMapMarkers = list;
+            ++mapMarkersRevision;
+        } else if (!cachedMapMarkers) {
+            cachedMapMarkers = list;
+        }
+    }
+
     void ReadHeroSnapshot(const ActiveWorldContext& world, LiveSnapshot& out) {
         out.playerMenuOpen = ReadPlayerMenuOpen(world);
+        {
+            const ULONGLONG nowMs = GetTickCount64();
+            if (lastMapMarkerScanMs == 0 || nowMs - lastMapMarkerScanMs >= 900) {
+                lastMapMarkerScanMs = nowMs;
+                RefreshMapMarkers();
+            }
+            out.mapMarkers = cachedMapMarkers;
+            out.mapMarkersRevision = mapMarkersRevision;
+        }
         // Health (already located in Gate 7 — 1 bulk RPM)
         if (world.verHealthLoc.Valid()) {
             uint8_t buf[kHealthComponentSize]{};

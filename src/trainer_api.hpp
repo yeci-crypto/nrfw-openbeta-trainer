@@ -252,6 +252,27 @@ struct ShortcutSnapshot {
 };
 using SharedShortcutList = std::shared_ptr<const std::vector<ShortcutSnapshot>>;
 
+// --- World map markers (read-only, from Moon.Forsaken.MapMarkersAggregator) ---
+// Vendors, quest/activity NPCs, quest targets and circular quest/bounty areas that
+// the game itself renders on its map. Purely informational; never writes memory.
+enum class MapMarkerKind : uint8_t {
+    Unknown = 0,
+    Vendor,  // .vendors.*
+    Npc,     // activities.npc.*
+    Quest,   // questTitle / quest targets
+    Area,    // ShowCircle / .bounties.* (radius in meters)
+};
+
+struct MapMarkerSnapshot {
+    MapMarkerKind kind = MapMarkerKind::Unknown;
+    float x = 0.0f, z = 0.0f; // world horizontal coordinates (meters)
+    float radius = 0.0f;      // meters, > 0 for Area markers
+    bool showCircle = false;
+    std::wstring nameZh, nameEn;
+    std::string id;           // localization key, used for classification
+};
+using SharedMapMarkerList = std::shared_ptr<const std::vector<MapMarkerSnapshot>>;
+
 // --- Wave 2: Finley World Dashboard (backed by docs/finley-world-memory-spec.md) ---
 // NOTE: Build 36823 has NO Finley NPC spawn in Sacrament (only a lore sign).
 enum class FinleyState : uint8_t {
@@ -727,6 +748,8 @@ struct LiveSnapshot {
     uint64_t shortcutsRevision = 0;
     bool shortcutsRefreshing = false;
     uint64_t shortcutsScanSeq = 0;
+    SharedMapMarkerList mapMarkers; // vendors / quest NPCs / quest areas (read-only)
+    uint64_t mapMarkersRevision = 0;
 
     // Active toggle states
     uint64_t toggleRevision = 0; // Monotonic F1-F6 intent, independent of local readback

@@ -31,6 +31,10 @@ constexpr COLORREF kSlimMarkerLocked = RGB(0xB8, 0xC6, 0xD4); // cool silver - d
 constexpr COLORREF kSlimMarkerRim    = RGB(0x0A, 0x0C, 0x10); // dark rim for separation
 constexpr COLORREF kSlimMarkerCore   = RGB(0xFF, 0xFF, 0xFF); // white core for closed diamond
 constexpr COLORREF kSlimPlayerArrow  = RGB(0xFF, 0x5A, 0x1F); // accent orange-red player arrow
+constexpr COLORREF kSlimVendorMarker = RGB(0xFF, 0xB4, 0x2E); // warm gold square - vendor
+constexpr COLORREF kSlimNpcMarker    = RGB(0xFF, 0xE8, 0x6B); // bright yellow circle - quest/activity NPC
+constexpr COLORREF kSlimQuestMarker  = RGB(0xFF, 0x6A, 0xD8); // magenta diamond - quest target
+constexpr COLORREF kSlimAreaMarker   = RGB(0xFF, 0x7A, 0xD6); // magenta hatch/outline - quest area
 constexpr COLORREF kSlimMapBackdrop  = RGB(0x12, 0x11, 0x10);
 constexpr COLORREF kSlimRingColor    = RGB(0xE6, 0xEF, 0xF5);
 
@@ -152,8 +156,62 @@ public:
         }
 
 
-        // High-contrast shortcut markers.
         const float pxPerMeter = static_cast<float>(radius) / kRangeMeters;
+
+        // Quest / bounty areas: approximate translucent circle (1/2-tone hatch plus a thin
+        // outline), clipped to the minimap disc. Radius comes from the game's marker data;
+        // exact shape fidelity is not required.
+        if (snap.inWorld && snap.mapMarkers && poseValid_) {
+            for (const auto& mk : *snap.mapMarkers) {
+                if (mk.kind != MapMarkerKind::Area) continue;
+                const float dx = mk.x - poseX_, dz = mk.z - poseZ_;
+                if (!std::isfinite(dx) || !std::isfinite(dz)) continue;
+                const float areaR = std::isfinite(mk.radius) && mk.radius > 0.0f ? mk.radius : 15.0f;
+                if (std::hypot(dx, dz) - areaR > kRangeMeters) continue;
+                const int px = cx + std::lround(dx * pxPerMeter);
+                const int py = cy - std::lround(dz * pxPerMeter);
+                const int pr = std::max(S(3), static_cast<int>(std::lround(areaR * pxPerMeter)));
+                HRGN discClip = CreateEllipticRgn(cx - radius, cy - radius, cx + radius + 1, cy + radius + 1);
+                if (!discClip) continue;
+                const int saved = SaveDC(dc);
+                if (saved && SelectClipRgn(dc, discClip) != ERROR) {
+                    HBRUSH hatch = CreateHatchBrush(HS_BDIAGONAL, kSlimAreaMarker);
+                    HPEN pen = CreatePen(PS_SOLID, std::max(1, S(1)), kSlimAreaMarker);
+                    HGDIOBJ ob = SelectObject(dc, hatch), op = SelectObject(dc, pen);
+                    Ellipse(dc, px - pr, py - pr, px + pr + 1, py + pr + 1);
+                    SelectObject(dc, op);
+                    SelectObject(dc, ob);
+                    DeleteObject(hatch);
+                    DeleteObject(pen);
+                }
+                DeleteObject(discClip);
+                if (saved) RestoreDC(dc, saved);
+            }
+        }
+
+        // Vendors (gold square), quest/activity NPCs (yellow circle) and quest targets
+        // (magenta diamond). Distinct shapes/colors from the cool-tone shortcut markers.
+        if (snap.inWorld && snap.mapMarkers && poseValid_) {
+            for (const auto& mk : *snap.mapMarkers) {
+                if (mk.kind == MapMarkerKind::Area || mk.kind == MapMarkerKind::Unknown) continue;
+                const float dx = mk.x - poseX_, dz = mk.z - poseZ_;
+                if (!std::isfinite(dx) || !std::isfinite(dz)) continue;
+                const float horiz = std::hypot(dx, dz);
+                if (horiz > kRangeMeters) continue;
+                const int px = cx + std::lround(dx * pxPerMeter);
+                const int py = cy - std::lround(dz * pxPerMeter);
+                if ((px - cx) * (px - cx) + (py - cy) * (py - cy) >= radius * radius) continue;
+                if (mk.kind == MapMarkerKind::Vendor) {
+                    DrawSquareMarker(dc, px, py, S(5), kSlimVendorMarker);
+                } else if (mk.kind == MapMarkerKind::Npc) {
+                    DrawMarker(dc, px, py, S(5), true, kSlimNpcMarker);
+                } else {
+                    DrawMarker(dc, px, py, S(6), false, kSlimQuestMarker);
+                }
+            }
+        }
+
+        // High-contrast shortcut markers.
         if (snap.inWorld && snap.shortcuts && poseValid_) {
             for (const auto& sc : *snap.shortcuts) {
                 if (!std::isfinite(sc.distance) || sc.distance > kRangeMeters) continue;
@@ -283,6 +341,14 @@ private:
         mapWasTrench_ = trench;
         mapCached_ = ok;
         return ok;
+    }
+
+    static void DrawSquareMarker(HDC dc, int cx, int cy, int r, COLORREF col) {
+        using namespace trainer::theme;
+        FillSolidRect(dc, RECT{cx - r - 2, cy - r - 2, cx + r + 3, cy + r + 3}, kSlimMarkerRim);
+        FillSolidRect(dc, RECT{cx - r, cy - r, cx + r + 1, cy + r + 1}, col);
+        const int c = std::max(1, r - 3);
+        FillSolidRect(dc, RECT{cx - c, cy - c, cx + c + 1, cy + c + 1}, kSlimMarkerCore);
     }
 
     static void DrawMarker(HDC dc, int cx, int cy, int r, bool open, COLORREF col) {
