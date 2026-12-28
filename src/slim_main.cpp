@@ -29,6 +29,7 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -1593,6 +1594,26 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
+// Give the slim overlay its own taskbar identity so Windows does not merge it
+// with the upstream trainer (different executable, different icon and title).
+void ApplySlimTaskbarIdentity() {
+    HMODULE shell = GetModuleHandleW(L"shell32.dll");
+    if (!shell) return;
+    using SetAumidFn = HRESULT(WINAPI*)(PCWSTR);
+    auto fn = reinterpret_cast<SetAumidFn>(
+        reinterpret_cast<void*>(GetProcAddress(shell, "SetCurrentProcessExplicitAppUserModelID")));
+    if (fn) fn(L"Yeci.NRFW.SlimMinimap.Slim");
+}
+
+// Tell Explorer the executable's icon may have changed after an auto-update or
+// rebuild so cached taskbar/desktop icons refresh instead of showing the old art.
+void NotifyShellIconRefresh() {
+    wchar_t path[MAX_PATH]{};
+    if (GetModuleFileNameW(nullptr, path, MAX_PATH)) {
+        SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW, path, nullptr);
+    }
+}
+
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
@@ -1601,16 +1622,28 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     // Keep the upstream freeware/anti-resale attribution embedded in the binary
     // for the provenance audit even though the compact window title is personal.
     slim::diag::Log(L"APP", L"%ls", moonknight_venompool::provenance::ResolveVerifiedFreewareBanner(false).c_str());
+    ApplySlimTaskbarIdentity();
+    NotifyShellIconRefresh();
     LoadConfig();
     slim::diag::Log(L"CFG", L"config loaded: pos=(%d,%d) topmost=%d mm=%d%d%d%d%d", g.cfg.posX, g.cfg.posY,
                     g.topmost ? 1 : 0, g.cfg.mmShortcuts ? 1 : 0, g.cfg.mmVendor ? 1 : 0, g.cfg.mmNpc ? 1 : 0,
                     g.cfg.mmQuest ? 1 : 0, g.cfg.mmArea ? 1 : 0);
 
+    const int bigIconW = std::max(32, GetSystemMetrics(SM_CXICON));
+    const int bigIconH = std::max(32, GetSystemMetrics(SM_CYICON));
+    const int smallIconW = std::max(16, GetSystemMetrics(SM_CXSMICON));
+    const int smallIconH = std::max(16, GetSystemMetrics(SM_CYSMICON));
+    HICON appIconBig = static_cast<HICON>(
+        LoadImageW(hInst, MAKEINTRESOURCEW(101), IMAGE_ICON, bigIconW, bigIconH, LR_DEFAULTCOLOR));
+    HICON appIconSmall = static_cast<HICON>(
+        LoadImageW(hInst, MAKEINTRESOURCEW(101), IMAGE_ICON, smallIconW, smallIconH, LR_DEFAULTCOLOR));
+
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = WndProc;
     wc.hInstance = hInst;
-    wc.hIcon = LoadIconW(hInst, MAKEINTRESOURCEW(101));
+    wc.hIcon = appIconBig ? appIconBig : LoadIconW(hInst, MAKEINTRESOURCEW(101));
+    wc.hIconSm = appIconSmall;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.hbrBackground = nullptr;
     wc.lpszClassName = L"NrfwSlimTrainer";
@@ -1624,6 +1657,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
                                 WS_POPUP, CW_USEDEFAULT, CW_USEDEFAULT, initW, initH,
                                 nullptr, nullptr, hInst, nullptr);
     if (!hwnd) return 1;
+    if (appIconBig) SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(appIconBig));
+    if (appIconSmall) SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(appIconSmall));
 
     g.assets.Initialize(hInst, nrfw::kAssetPakResourceId);
     g.engine = std::make_unique<TrainerEngine>();
@@ -1653,6 +1688,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     g.visualRadar.Invalidate();
     g.assets.Shutdown();
     DestroyFonts();
+    if (appIconBig) DestroyIcon(appIconBig);
+    if (appIconSmall) DestroyIcon(appIconSmall);
     slim::diag::Shutdown();
     return 0;
 }
