@@ -12,7 +12,7 @@
 // Slim build resource script: icon, manifest, version info, embedded official
 // map/icon asset pack (for the optional visual terrain radar). No LAN web assets.
 1 24 "app.manifest"
-101 ICON "app.ico"
+101 ICON "slim_app.ico"
 201 RCDATA "nrfw_assets.pak"
 
 1 VERSIONINFO
