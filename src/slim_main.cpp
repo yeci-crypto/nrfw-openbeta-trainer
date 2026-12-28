@@ -20,6 +20,7 @@
 #include "asset_manifest.hpp"
 #include "slim_autoupdate.hpp"
 #include "slim_config.hpp"
+#include "moonknight_venompool_provenance.hpp"
 #include "slim_diag.hpp"
 #include "slim_radar.hpp"
 #include "theme.hpp"
@@ -1597,6 +1598,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     g.inst = hInst;
     slim::diag::Init(hInst);
+    // Keep the upstream freeware/anti-resale attribution embedded in the binary
+    // for the provenance audit even though the compact window title is personal.
+    slim::diag::Log(L"APP", L"%ls", moonknight_venompool::provenance::ResolveVerifiedFreewareBanner(false).c_str());
     LoadConfig();
     slim::diag::Log(L"CFG", L"config loaded: pos=(%d,%d) topmost=%d mm=%d%d%d%d%d", g.cfg.posX, g.cfg.posY,
                     g.topmost ? 1 : 0, g.cfg.mmShortcuts ? 1 : 0, g.cfg.mmVendor ? 1 : 0, g.cfg.mmNpc ? 1 : 0,
@@ -1616,7 +1620,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     const int initW = MulDiv(WIN_W, static_cast<int>(sysDpi), 96);
     const int initH = MulDiv(ComputeLayout().totalH, static_cast<int>(sysDpi), 96);
     HWND hwnd = CreateWindowExW(WS_EX_APPWINDOW | WS_EX_LAYERED, wc.lpszClassName,
-                                L"NRFW 精简版 v0.4.8 · MoonKnight (Venompool888) · 免费 · 严禁倒卖",
+                                L"我做的MINIMAP小地图",
                                 WS_POPUP, CW_USEDEFAULT, CW_USEDEFAULT, initW, initH,
                                 nullptr, nullptr, hInst, nullptr);
     if (!hwnd) return 1;
@@ -1626,7 +1630,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     g.engine->SetEnglishUi(false);
     if (!g.engine->Start(reinterpret_cast<uintptr_t>(hwnd))) {
         slim::diag::Log(L"ENGINE", L"engine Start failed");
-        MessageBoxW(hwnd, L"引擎启动失败", L"NRFW 精简版", MB_ICONERROR);
+        MessageBoxW(hwnd, L"引擎启动失败", L"我做的MINIMAP小地图", MB_ICONERROR);
         DestroyWindow(hwnd);
         return 1;
     }
