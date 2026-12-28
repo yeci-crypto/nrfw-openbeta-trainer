@@ -65,7 +65,8 @@ public:
     // the panel), terrain, backdrop and bezel are skipped so only markers, rings and
     // the player arrow float transparently over the game.
     RadarDisc Paint(HDC dc, const RECT& rect, int stripH, const LiveSnapshot& snap,
-                    UINT dpi, trainer::AssetLoader& assets, bool showBackdrop) {
+                    UINT dpi, trainer::AssetLoader& assets, bool showBackdrop,
+                    const RadarMarkerStyle& style = RadarMarkerStyle{}) {
         using namespace trainer::theme;
         auto S = [dpi](int px) { return Scale(px, dpi); };
 
@@ -161,7 +162,7 @@ public:
         // Quest / bounty areas: approximate translucent circle (1/2-tone hatch plus a thin
         // outline), clipped to the minimap disc. Radius comes from the game's marker data;
         // exact shape fidelity is not required.
-        if (snap.inWorld && snap.mapMarkers && poseValid_) {
+        if (style.showArea && snap.inWorld && snap.mapMarkers && poseValid_) {
             for (const auto& mk : *snap.mapMarkers) {
                 if (mk.kind != MapMarkerKind::Area) continue;
                 const float dx = mk.x - poseX_, dz = mk.z - poseZ_;
@@ -202,17 +203,20 @@ public:
                 const int py = cy - std::lround(dz * pxPerMeter);
                 if ((px - cx) * (px - cx) + (py - cy) * (py - cy) >= radius * radius) continue;
                 if (mk.kind == MapMarkerKind::Vendor) {
-                    DrawSquareMarker(dc, px, py, S(5), kSlimVendorMarker);
+                    if (!style.showVendor) continue;
+                    DrawShapeMarker(dc, px, py, S(5), style.vendorShape, kSlimVendorMarker);
                 } else if (mk.kind == MapMarkerKind::Npc) {
-                    DrawMarker(dc, px, py, S(5), true, kSlimNpcMarker);
+                    if (!style.showNpc) continue;
+                    DrawShapeMarker(dc, px, py, S(5), style.npcShape, kSlimNpcMarker);
                 } else {
-                    DrawMarker(dc, px, py, S(6), false, kSlimQuestMarker);
+                    if (!style.showQuest) continue;
+                    DrawShapeMarker(dc, px, py, S(6), style.questShape, kSlimQuestMarker);
                 }
             }
         }
 
         // High-contrast shortcut markers.
-        if (snap.inWorld && snap.shortcuts && poseValid_) {
+        if (style.showShortcuts && snap.inWorld && snap.shortcuts && poseValid_) {
             for (const auto& sc : *snap.shortcuts) {
                 if (!std::isfinite(sc.distance) || sc.distance > kRangeMeters) continue;
                 const bool absolute = (sc.x != 0.0f || sc.z != 0.0f);
@@ -343,12 +347,39 @@ private:
         return ok;
     }
 
-    static void DrawSquareMarker(HDC dc, int cx, int cy, int r, COLORREF col) {
+    // Filled icon shape used for vendor / NPC / quest markers (user-selectable).
+    static void DrawShapeRaw(HDC dc, int cx, int cy, int r, RadarIconShape shape, COLORREF col) {
         using namespace trainer::theme;
-        FillSolidRect(dc, RECT{cx - r - 2, cy - r - 2, cx + r + 3, cy + r + 3}, kSlimMarkerRim);
-        FillSolidRect(dc, RECT{cx - r, cy - r, cx + r + 1, cy + r + 1}, col);
-        const int c = std::max(1, r - 3);
-        FillSolidRect(dc, RECT{cx - c, cy - c, cx + c + 1, cy + c + 1}, kSlimMarkerCore);
+        switch (shape) {
+        case RadarIconShape::Circle:
+            DrawCircle(dc, cx, cy, r, col);
+            break;
+        case RadarIconShape::Square:
+            FillSolidRect(dc, RECT{cx - r, cy - r, cx + r + 1, cy + r + 1}, col);
+            break;
+        case RadarIconShape::Triangle: {
+            const POINT tri[3] = {{cx, cy - r}, {cx + r, cy + r}, {cx - r, cy + r}};
+            HBRUSH br = CreateSolidBrush(col);
+            HPEN pen = CreatePen(PS_SOLID, 1, col);
+            HGDIOBJ ob = SelectObject(dc, br), op = SelectObject(dc, pen);
+            Polygon(dc, tri, 3);
+            SelectObject(dc, op);
+            SelectObject(dc, ob);
+            DeleteObject(pen);
+            DeleteObject(br);
+            break;
+        }
+        case RadarIconShape::Diamond:
+        default:
+            DrawDiamond(dc, cx, cy, r + 1, col);
+            break;
+        }
+    }
+
+    static void DrawShapeMarker(HDC dc, int cx, int cy, int r, RadarIconShape shape, COLORREF col) {
+        DrawShapeRaw(dc, cx, cy, r + 2, shape, kSlimMarkerRim);
+        DrawShapeRaw(dc, cx, cy, r, shape, col);
+        if (r >= 4) DrawShapeRaw(dc, cx, cy, std::max(1, r - 3), shape, kSlimMarkerCore);
     }
 
     static void DrawMarker(HDC dc, int cx, int cy, int r, bool open, COLORREF col) {

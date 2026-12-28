@@ -273,6 +273,25 @@ struct MapMarkerSnapshot {
 };
 using SharedMapMarkerList = std::shared_ptr<const std::vector<MapMarkerSnapshot>>;
 
+// Minimap marker presentation chosen by the user (persisted in slim_config.json).
+enum class RadarIconShape : uint8_t {
+    Diamond = 0,
+    Circle,
+    Square,
+    Triangle,
+};
+
+struct RadarMarkerStyle {
+    bool showShortcuts = true;
+    bool showVendor = true;
+    bool showNpc = true;
+    bool showQuest = true;
+    bool showArea = true;
+    RadarIconShape vendorShape = RadarIconShape::Square;
+    RadarIconShape npcShape = RadarIconShape::Circle;
+    RadarIconShape questShape = RadarIconShape::Diamond;
+};
+
 // --- Wave 2: Finley World Dashboard (backed by docs/finley-world-memory-spec.md) ---
 // NOTE: Build 36823 has NO Finley NPC spawn in Sacrament (only a lore sign).
 enum class FinleyState : uint8_t {

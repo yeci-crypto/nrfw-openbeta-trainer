@@ -6,8 +6,9 @@
 // and a compact nearby-shortcut radar. Every other capability is compiled out.
 //
 // Minimal frameless overlay centred on a circular terrain minimap with no
-// rectangular backdrop. Four round rim buttons at 5/6/7/8 o'clock pin the window,
-// open the shortcut-list panel and settings panel downward, or close the app.
+// rectangular backdrop. Five round rim buttons at 4/5/6/7/8 o'clock pin the
+// window, open the minimap-marker config panel, the shortcut list, the main
+// settings panel (all downward), or close the app.
 // Switches use an orange-red accent track with a square knob; option groups use
 // flat neutral segmented cells with an accent selected cell. The window starts
 // pinned on top; the corner pin icon shows 丅 while pinned, 丄 when unpinned.
@@ -52,6 +53,8 @@ constexpr int RADAR_ROW_H = 21;
 constexpr int COMBAT_H = 152;
 constexpr int WORLD_H = 134;        // no radar toggle row (minimap is always visual)
 constexpr int CONTENT_H = COMBAT_H + WORLD_H;
+constexpr int MAPCFG_ROW_H = 30;
+constexpr int MAPCFG_H = 8 + 5 * MAPCFG_ROW_H + 4; // minimap marker config panel
 constexpr int kNoPos = -100000;
 constexpr int kTimePresetCount = 5;
 constexpr int kWeatherChoiceCount = 5;
@@ -90,10 +93,19 @@ constexpr COLORREF kRadarWell  = RGB(0x20, 0x1E, 0x20); // translucent settings 
 
 enum HitId : int {
     H_NONE = 0,
-    H_PIN,       // 5 o'clock: pin / unpin
+    H_PIN,       // 4 o'clock: pin / unpin
+    H_MAPCFG,    // 5 o'clock: minimap marker config panel
     H_LIST,      // 6 o'clock: shortcut message list panel
     H_SETTINGS,  // 7 o'clock: settings panel
     H_CLOSE,     // 8 o'clock: close
+    H_MM_SHORTCUTS,
+    H_MM_VENDOR,
+    H_MM_NPC,
+    H_MM_QUEST,
+    H_MM_AREA,
+    H_MM_VENDOR_ICON,
+    H_MM_NPC_ICON,
+    H_MM_QUEST_ICON,
     H_LOCK,
     H_PARRY,
     H_EXP,
@@ -129,6 +141,15 @@ struct SlimConfig {
     bool radar = false;
     int posX = kNoPos;
     int posY = kNoPos;
+    // Minimap marker visibility and icon shapes (0 diamond, 1 circle, 2 square, 3 triangle).
+    bool mmShortcuts = true;
+    bool mmVendor = true;
+    bool mmNpc = true;
+    bool mmQuest = true;
+    bool mmArea = true;
+    int vendorIcon = 2;
+    int npcIcon = 1;
+    int questIcon = 0;
 };
 
 struct App {
@@ -148,6 +169,7 @@ struct App {
     bool topmost = true;
     bool showList = false;
     bool showSettings = false;
+    bool showMapCfg = false;
     bool mouseInside = false;
     bool menuHidden = false;
     int cursorX = -1;
@@ -215,16 +237,29 @@ void LoadConfig() {
     g.cfg.radar = ReadInt(text, L"radar", 0, 0, 1) != 0;
     g.cfg.posX = ReadInt(text, L"posX", kNoPos, -32000, 32000);
     g.cfg.posY = ReadInt(text, L"posY", kNoPos, -32000, 32000);
+    g.cfg.mmShortcuts = ReadInt(text, L"mmShortcuts", 1, 0, 1) != 0;
+    g.cfg.mmVendor = ReadInt(text, L"mmVendor", 1, 0, 1) != 0;
+    g.cfg.mmNpc = ReadInt(text, L"mmNpc", 1, 0, 1) != 0;
+    g.cfg.mmQuest = ReadInt(text, L"mmQuest", 1, 0, 1) != 0;
+    g.cfg.mmArea = ReadInt(text, L"mmArea", 1, 0, 1) != 0;
+    g.cfg.vendorIcon = ReadInt(text, L"vendorIcon", 2, 0, 3);
+    g.cfg.npcIcon = ReadInt(text, L"npcIcon", 1, 0, 3);
+    g.cfg.questIcon = ReadInt(text, L"questIcon", 0, 0, 3);
 }
 
 void SaveConfig() {
-    char buf[640];
+    char buf[1024];
     const int n = std::snprintf(buf, sizeof(buf),
         "{\n  \"lockHp\": %d,\n  \"parry\": %d,\n  \"exp\": %d,\n  \"insight\": %d,\n  \"gather\": %d,\n"
         "  \"weatherPreset\": %d,\n  \"timePreset\": %d,\n  \"radar\": %d,\n"
-        "  \"posX\": %d,\n  \"posY\": %d\n}\n",
+        "  \"posX\": %d,\n  \"posY\": %d,\n"
+        "  \"mmShortcuts\": %d,\n  \"mmVendor\": %d,\n  \"mmNpc\": %d,\n  \"mmQuest\": %d,\n  \"mmArea\": %d,\n"
+        "  \"vendorIcon\": %d,\n  \"npcIcon\": %d,\n  \"questIcon\": %d\n}\n",
         g.cfg.lockHp ? 1 : 0, g.cfg.parry, g.cfg.exp, g.cfg.insight, g.cfg.gather,
-        g.cfg.weatherPreset, g.cfg.timePreset, g.cfg.radar ? 1 : 0, g.cfg.posX, g.cfg.posY);
+        g.cfg.weatherPreset, g.cfg.timePreset, g.cfg.radar ? 1 : 0, g.cfg.posX, g.cfg.posY,
+        g.cfg.mmShortcuts ? 1 : 0, g.cfg.mmVendor ? 1 : 0, g.cfg.mmNpc ? 1 : 0,
+        g.cfg.mmQuest ? 1 : 0, g.cfg.mmArea ? 1 : 0,
+        g.cfg.vendorIcon, g.cfg.npcIcon, g.cfg.questIcon);
     if (n <= 0) return;
     FILE* f = nullptr;
     if (_wfopen_s(&f, ConfigPath().c_str(), L"wb") != 0 || !f) return;
@@ -360,9 +395,11 @@ struct Layout {
     RECT map{};
     RECT msg{};
     RECT pinBtn{};
+    RECT cfgBtn{};
     RECT listBtn{};
     RECT settingsBtn{};
     RECT closeBtn{};
+    RECT mapCfg{};
     RECT list{};
     RECT settings{};
     int listH = 0;
@@ -388,13 +425,19 @@ Layout ComputeLayout() {
     L.map = Sc(0, 0, WIN_W, MAP_AREA_H);
     L.msg = Sc(0, MAP_AREA_H, WIN_W, TOP_H);
 
-    // Four circular buttons ride the minimap circle: pin(5), list(6), settings(7), close(8).
-    L.pinBtn = RimButtonRect(5);
+    // Five circular buttons ride the minimap circle: pin(4), minimap config(5),
+    // list(6), settings(7), close(8).
+    L.pinBtn = RimButtonRect(4);
+    L.cfgBtn = RimButtonRect(5);
     L.listBtn = RimButtonRect(6);
     L.settingsBtn = RimButtonRect(7);
     L.closeBtn = RimButtonRect(8);
 
     int y = TOP_H;
+    if (g.showMapCfg) {
+        L.mapCfg = Sc(0, y, WIN_W, y + MAPCFG_H);
+        y += MAPCFG_H;
+    }
     if (g.showList) {
         L.listH = ListPanelHeight();
         L.list = Sc(0, y, WIN_W, y + L.listH);
@@ -639,6 +682,126 @@ bool CursorInRect(const RECT& r) {
            g.cursorX >= r.left && g.cursorX < r.right && g.cursorY >= r.top && g.cursorY < r.bottom;
 }
 
+void DrawGearIcon(HDC dc, int cx, int cy, COLORREF col) {
+    constexpr double kPi = 3.14159265358979323846;
+    const int r = S(4);
+    const int penW = std::max(1, S(2));
+    HPEN pen = CreatePen(PS_SOLID, penW, col);
+    HGDIOBJ op = SelectObject(dc, pen);
+    HGDIOBJ ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    Ellipse(dc, cx - r, cy - r, cx + r + 1, cy + r + 1);
+    for (int i = 0; i < 8; ++i) {
+        const double a = i * kPi / 4.0;
+        const int x0 = cx + static_cast<int>(std::lround(std::cos(a) * (r + S(1))));
+        const int y0 = cy + static_cast<int>(std::lround(std::sin(a) * (r + S(1))));
+        const int x1 = cx + static_cast<int>(std::lround(std::cos(a) * (r + S(5))));
+        const int y1 = cy + static_cast<int>(std::lround(std::sin(a) * (r + S(5))));
+        MoveToEx(dc, x0, y0, nullptr);
+        LineTo(dc, x1, y1);
+    }
+    SelectObject(dc, ob);
+    SelectObject(dc, op);
+    DeleteObject(pen);
+}
+
+void DrawPickerGlyph(HDC dc, int cx, int cy, int r, RadarIconShape shape, COLORREF col) {
+    switch (shape) {
+    case RadarIconShape::Circle:
+        DrawCircle(dc, cx, cy, r, col);
+        break;
+    case RadarIconShape::Square:
+        FillSolidRect(dc, RECT{cx - r, cy - r, cx + r + 1, cy + r + 1}, col);
+        break;
+    case RadarIconShape::Triangle: {
+        const POINT tri[3] = {{cx, cy - r}, {cx + r, cy + r - 1}, {cx - r, cy + r - 1}};
+        HBRUSH br = CreateSolidBrush(col);
+        HPEN pen = CreatePen(PS_SOLID, 1, col);
+        HGDIOBJ ob = SelectObject(dc, br), op = SelectObject(dc, pen);
+        Polygon(dc, tri, 3);
+        SelectObject(dc, op);
+        SelectObject(dc, ob);
+        DeleteObject(pen);
+        DeleteObject(br);
+        break;
+    }
+    case RadarIconShape::Diamond:
+    default:
+        DrawDiamond(dc, cx + 1, cy, r + 1, col);
+        break;
+    }
+}
+
+void DrawShapePicker(HDC dc, const RECT& box, int selected, int hoverIdx, bool enabled, int hitId) {
+    FillSolidRect(dc, box, kCtlWell);
+    const int pad = S(2), gap = S(2), n = 4;
+    const int innerW = (box.right - box.left) - pad * 2;
+    const int cw = (innerW - gap * (n - 1)) / n;
+    const int ch = (box.bottom - box.top) - pad * 2;
+    for (int i = 0; i < n; ++i) {
+        RECT cell{box.left + pad + i * (cw + gap), box.top + pad, 0, 0};
+        cell.right = cell.left + cw;
+        cell.bottom = cell.top + ch;
+        const bool sel = (i == selected);
+        const bool hov = enabled && !sel && hoverIdx == i;
+        if (sel) FillSolidRect(dc, cell, enabled ? kAccent : kAccentDim);
+        else if (hov) FillSolidRect(dc, cell, kCtlHover);
+        const COLORREF gc = !enabled ? (sel ? kCtlTextDim : kCtlTextOff)
+                                     : ((sel || hov) ? kCtlTextOn : kCtlLabel);
+        const int gcx = (cell.left + cell.right) / 2, gcy = (cell.top + cell.bottom) / 2;
+        DrawPickerGlyph(dc, gcx, gcy, S(4), static_cast<RadarIconShape>(i), gc);
+        AddHit(hitId, cell, i, enabled);
+    }
+}
+
+RadarMarkerStyle CurrentMarkerStyle() {
+    RadarMarkerStyle st{};
+    st.showShortcuts = g.cfg.mmShortcuts;
+    st.showVendor = g.cfg.mmVendor;
+    st.showNpc = g.cfg.mmNpc;
+    st.showQuest = g.cfg.mmQuest;
+    st.showArea = g.cfg.mmArea;
+    st.vendorShape = static_cast<RadarIconShape>(std::clamp(g.cfg.vendorIcon, 0, 3));
+    st.npcShape = static_cast<RadarIconShape>(std::clamp(g.cfg.npcIcon, 0, 3));
+    st.questShape = static_cast<RadarIconShape>(std::clamp(g.cfg.questIcon, 0, 3));
+    return st;
+}
+
+// Minimap marker config: which marker classes show, and which icon shape each uses.
+// Same flat switch / segmented-control style as the main settings panel.
+void DrawMapCfgPanel(HDC dc, const RECT& c) {
+    if (CursorInRect(c)) FillSolidRect(dc, c, kRadarWell);
+    const int left = c.left, right = c.right;
+    int y = c.top + S(6);
+
+    auto switchRow = [&](const wchar_t* label, bool on, int hitId) {
+        const RECT row{left, y, right, y + S(MAPCFG_ROW_H)};
+        DrawText1(dc, label, RECT{left + S(4), row.top, right - S(48), row.bottom},
+                  g.fBody, on ? kCtlLabel : kCtlTextOff, DT_LEFT);
+        const RECT swrc{right - S(36), row.top + S(4), right, row.top + S(24)};
+        DrawSwitch(dc, swrc, on, true);
+        AddHit(hitId, RECT{left, row.top, right, row.bottom}, 0, true);
+        y += S(MAPCFG_ROW_H);
+    };
+    auto shapeRow = [&](const wchar_t* label, bool on, int sel, int hitToggle, int hitShape) {
+        const RECT row{left, y, right, y + S(MAPCFG_ROW_H)};
+        DrawText1(dc, label, RECT{left + S(4), row.top, left + S(64), row.bottom},
+                  g.fBody, on ? kCtlLabel : kCtlTextOff, DT_LEFT);
+        const RECT box{left + S(66), row.top + S(3), left + S(66) + S(96), row.top + S(25)};
+        DrawShapePicker(dc, box, sel, g.hoverId == hitShape ? g.hoverArg : -1, on, hitShape);
+        const RECT swrc{right - S(36), row.top + S(4), right, row.top + S(24)};
+        DrawSwitch(dc, swrc, on, true);
+        AddHit(hitToggle, RECT{right - S(44), row.top, right, row.bottom}, 0, true);
+        AddHit(hitToggle, RECT{left, row.top, left + S(64), row.bottom}, 0, true);
+        y += S(MAPCFG_ROW_H);
+    };
+
+    switchRow(L"捷径", g.cfg.mmShortcuts, H_MM_SHORTCUTS);
+    shapeRow(L"商人", g.cfg.mmVendor, g.cfg.vendorIcon, H_MM_VENDOR, H_MM_VENDOR_ICON);
+    shapeRow(L"任务NPC", g.cfg.mmNpc, g.cfg.npcIcon, H_MM_NPC, H_MM_NPC_ICON);
+    shapeRow(L"任务目标", g.cfg.mmQuest, g.cfg.questIcon, H_MM_QUEST, H_MM_QUEST_ICON);
+    switchRow(L"任务区域", g.cfg.mmArea, H_MM_AREA);
+}
+
 void DrawSettings(HDC dc, const RECT& c) {
     // Plate appears only while the pointer is over this panel.
     if (CursorInRect(c)) FillSolidRect(dc, c, kRadarWell);
@@ -700,13 +863,21 @@ void DrawMinimapUi(HDC dc, const Layout& L) {
     const COLORREF iconCol = RGB(0xEC, 0xE8, 0xE8);
     const COLORREF iconHover = RGB(0xFF, 0xFF, 0xFF);
 
-    // 5 o'clock: pin / unpin.
+    // 4 o'clock: pin / unpin.
     {
         const bool hov = IsHover(H_PIN, 0);
         DrawCircleButtonFace(dc, L.pinBtn, hov, g.topmost);
         const int cx = (L.pinBtn.left + L.pinBtn.right) / 2, cy = (L.pinBtn.top + L.pinBtn.bottom) / 2;
         DrawPinIcon(dc, cx, cy, g.topmost, hov ? iconHover : iconCol);
         AddHit(H_PIN, L.pinBtn, 0, true);
+    }
+    // 5 o'clock: minimap marker config panel.
+    {
+        const bool hov = IsHover(H_MAPCFG, 0);
+        DrawCircleButtonFace(dc, L.cfgBtn, hov, g.showMapCfg);
+        const int cx = (L.cfgBtn.left + L.cfgBtn.right) / 2, cy = (L.cfgBtn.top + L.cfgBtn.bottom) / 2;
+        DrawGearIcon(dc, cx, cy, hov ? iconHover : iconCol);
+        AddHit(H_MAPCFG, L.cfgBtn, 0, true);
     }
     // 6 o'clock: shortcut message list panel.
     {
@@ -795,8 +966,9 @@ void PaintAll(HDC dc, const RECT& cr) {
     const Layout L = ComputeLayout();
 
     // Circular terrain minimap is the core; everything outside the disc stays transparent.
-    g.radarDisc = g.visualRadar.Paint(dc, L.map, 0, g.snap, g.dpi, g.assets, true);
+    g.radarDisc = g.visualRadar.Paint(dc, L.map, 0, g.snap, g.dpi, g.assets, true, CurrentMarkerStyle());
     DrawMinimapUi(dc, L);
+    if (g.showMapCfg) DrawMapCfgPanel(dc, L.mapCfg);
     if (g.showList) DrawListPanel(dc, L.list);
     if (g.showSettings) DrawSettings(dc, L.settings);
 }
@@ -873,7 +1045,7 @@ void Activate(int id, int arg) {
     if (id == H_LIST) {
         const bool open = !g.showList;
         g.showList = open;
-        if (open) g.showSettings = false;
+        if (open) { g.showSettings = false; g.showMapCfg = false; }
         g.hoverId = H_NONE;
         g.hoverArg = 0;
         g.hits.clear();
@@ -883,13 +1055,47 @@ void Activate(int id, int arg) {
     } else if (id == H_SETTINGS) {
         const bool open = !g.showSettings;
         g.showSettings = open;
-        if (open) g.showList = false;
+        if (open) { g.showList = false; g.showMapCfg = false; }
         g.hoverId = H_NONE;
         g.hoverArg = 0;
         g.hits.clear();
         ResizeToContent();
         InvalidateRect(g.hwnd, nullptr, FALSE);
         return;
+    } else if (id == H_MAPCFG) {
+        const bool open = !g.showMapCfg;
+        g.showMapCfg = open;
+        if (open) { g.showList = false; g.showSettings = false; }
+        g.hoverId = H_NONE;
+        g.hoverArg = 0;
+        g.hits.clear();
+        ResizeToContent();
+        InvalidateRect(g.hwnd, nullptr, FALSE);
+        return;
+    } else if (id == H_MM_SHORTCUTS) {
+        g.cfg.mmShortcuts = !g.cfg.mmShortcuts;
+        SaveConfig();
+    } else if (id == H_MM_VENDOR) {
+        g.cfg.mmVendor = !g.cfg.mmVendor;
+        SaveConfig();
+    } else if (id == H_MM_NPC) {
+        g.cfg.mmNpc = !g.cfg.mmNpc;
+        SaveConfig();
+    } else if (id == H_MM_QUEST) {
+        g.cfg.mmQuest = !g.cfg.mmQuest;
+        SaveConfig();
+    } else if (id == H_MM_AREA) {
+        g.cfg.mmArea = !g.cfg.mmArea;
+        SaveConfig();
+    } else if (id == H_MM_VENDOR_ICON) {
+        g.cfg.vendorIcon = std::clamp(arg, 0, 3);
+        SaveConfig();
+    } else if (id == H_MM_NPC_ICON) {
+        g.cfg.npcIcon = std::clamp(arg, 0, 3);
+        SaveConfig();
+    } else if (id == H_MM_QUEST_ICON) {
+        g.cfg.questIcon = std::clamp(arg, 0, 3);
+        SaveConfig();
     } else if (id == H_PIN) {
         g.topmost = !g.topmost;
         SetWindowPos(g.hwnd, g.topmost ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
