@@ -206,7 +206,20 @@ public:
                 if ((px - cx) * (px - cx) + (py - cy) * (py - cy) >= radius * radius) continue;
                 if (mk.kind == MapMarkerKind::Chest) {
                     if (!style.showChest) continue;
-                    DrawShapeMarker(dc, px, py, S(6), RadarIconShape::Square, kSlimChestMarker);
+                    const int r = S(6);
+                    if (mk.looted) {
+                        // Hollow azure square outline once the chest has been looted.
+                        HGDIOBJ oldBr = SelectObject(dc, GetStockObject(NULL_BRUSH));
+                        HPEN pen = CreatePen(PS_SOLID, std::max(1, S(1)), kSlimChestMarker);
+                        HGDIOBJ oldPen = SelectObject(dc, pen);
+                        Rectangle(dc, px - r, py - r, px + r + 1, py + r + 1);
+                        SelectObject(dc, oldPen);
+                        SelectObject(dc, oldBr);
+                        DeleteObject(pen);
+                    } else {
+                        DrawShapeRaw(dc, px, py, r + 1, RadarIconShape::Square, kSlimMarkerRim);
+                        DrawShapeRaw(dc, px, py, r, RadarIconShape::Square, kSlimChestMarker);
+                    }
                 } else if (mk.kind == MapMarkerKind::Vendor) {
                     if (!style.showVendor) continue;
                     DrawShapeMarker(dc, px, py, S(5), style.vendorShape, kSlimVendorMarker);

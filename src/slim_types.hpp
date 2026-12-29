@@ -28,6 +28,7 @@ struct MapMarkerSnapshot {
     float x = 0.0f, z = 0.0f; // world horizontal coordinates (meters)
     float radius = 0.0f;      // meters, > 0 for Area markers
     bool showCircle = false;
+    bool looted = false;      // Chest markers only: LootContainerComponent empty after looting
     std::wstring nameZh, nameEn;
     std::string id;           // localization key, used for classification
 };

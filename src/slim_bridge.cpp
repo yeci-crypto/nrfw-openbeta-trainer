@@ -549,7 +549,8 @@ struct OverlayReader {
     // LocalTransform, plus ContainerComponent.+0x0C != 0. Coordinates come from
     // TransformComponent's FPVector (FP / 65536 = meters). A chest whose
     // LootContainerComponent bytes are all zero has already been looted and is
-    // omitted. Read-only: no writes to the game process.
+    // still reported with looted=true so the minimap draws a hollow outline.
+    // Read-only: no writes to the game process.
     std::vector<MapMarkerSnapshot> cachedQuantumChests{};
 
     static int32_t FindComponentId(const std::unordered_map<std::string, int32_t>& nameToId,
@@ -665,11 +666,11 @@ struct OverlayReader {
         for (int32_t ei = 0; ei < cap; ++ei) {
             if (!mContainer[ei] || !mLoot[ei] || !mInteract[ei] || !mRespawn[ei] ||
                 !containerFlag[ei] || !mLocalTransform[ei] || !hasTransform[ei]) continue;
-            if (!lootNonEmpty[ei]) continue;
             MapMarkerSnapshot mk{};
             mk.kind = MapMarkerKind::Chest;
             mk.x = chestX[ei];
             mk.z = chestZ[ei];
+            mk.looted = lootNonEmpty[ei] ? false : true;
             mk.id = "portal.chest";
             cachedQuantumChests.push_back(std::move(mk));
         }
