@@ -34,8 +34,14 @@ struct MapMarkerSnapshot {
 };
 using SharedMapMarkerList = std::shared_ptr<const std::vector<MapMarkerSnapshot>>;
 
-// Minimap marker visibility chosen by the user (persisted in slim_config.json).
-// Category silhouettes and state styling come from the embedded icon atlas.
+// Minimap marker presentation chosen by the user (persisted in slim_config.json).
+enum class RadarIconShape : uint8_t {
+    Diamond = 0,
+    Circle,
+    Square,
+    Triangle,
+};
+
 struct RadarMarkerStyle {
     bool showShortcuts = true;
     bool showVendor = true;
@@ -43,6 +49,9 @@ struct RadarMarkerStyle {
     bool showQuest = true;
     bool showArea = true;
     bool showChest = true;
+    RadarIconShape vendorShape = RadarIconShape::Square;
+    RadarIconShape npcShape = RadarIconShape::Circle;
+    RadarIconShape questShape = RadarIconShape::Diamond;
 };
 
 // Read-only overlay state polled from the game by slim_bridge.cpp.

@@ -12,7 +12,6 @@
 #include "asset_loader.hpp"
 #include "asset_manifest.hpp"
 #include "finley_catalog.hpp"
-#include "slim_icons.hpp"
 #include "theme.hpp"
 #include "trainer_api.hpp"
 
@@ -24,11 +23,20 @@
 
 namespace nrfw::slim {
 
-// Marker palette for non-atlas elements (quest areas, player arrow, bezel).
-// All category/state icon colors live in the embedded slim_icons.png atlas.
-constexpr COLORREF kSlimMarkerRim    = RGB(0x0A, 0x0C, 0x10); // dark rim for player arrow
+// Marker palette: cool cyan/green/blue against the warm yellow-black-grey map.
+constexpr COLORREF kSlimMarkerClosed = RGB(0x2E, 0xD8, 0xFF); // bright cyan - closed shortcut
+constexpr COLORREF kSlimMarkerOpen   = RGB(0x52, 0xF2, 0x9B); // bright mint - open shortcut
+constexpr COLORREF kSlimMarkerReuse  = RGB(0x78, 0xD4, 0xFF); // sky blue - reusable open shortcut
+constexpr COLORREF kSlimMarkerLocked = RGB(0xB8, 0xC6, 0xD4); // cool silver - disabled/locked
+constexpr COLORREF kSlimMarkerRim    = RGB(0x0A, 0x0C, 0x10); // dark rim for separation
+constexpr COLORREF kSlimMarkerCore   = RGB(0xFF, 0xFF, 0xFF); // white core for closed diamond
 constexpr COLORREF kSlimPlayerArrow  = RGB(0xFF, 0x5A, 0x1F); // accent orange-red player arrow
+constexpr COLORREF kSlimVendorMarker = RGB(0xFF, 0xB4, 0x2E); // warm gold square - vendor
+constexpr COLORREF kSlimNpcMarker    = RGB(0xFF, 0xE8, 0x6B); // bright yellow circle - quest/activity NPC
+constexpr COLORREF kSlimQuestMarker  = RGB(0xFF, 0x6A, 0xD8); // magenta diamond - quest target
 constexpr COLORREF kSlimAreaMarker   = RGB(0xFF, 0x7A, 0xD6); // magenta hatch/outline - quest area
+constexpr COLORREF kSlimChestMarker  = RGB(0x3D, 0xB8, 0xFF); // azure blue square - portal chest
+constexpr COLORREF kSlimFinleyStar   = RGB(0xFF, 0xE2, 0x3D); // bright yellow star - Finley NPC (not configurable)
 constexpr COLORREF kSlimMapBackdrop  = RGB(0x12, 0x11, 0x10);
 constexpr COLORREF kSlimRingColor    = RGB(0xE6, 0xEF, 0xF5);
 
@@ -184,39 +192,48 @@ public:
             }
         }
 
-        // World markers from the embedded icon atlas. Silhouette = category,
-        // fill/outline = state. Each marker is one AlphaBlend from the 32px cells.
+        // Vendors (gold square), quest/activity NPCs (yellow circle) and quest targets
+        // (magenta diamond). Distinct shapes/colors from the cool-tone shortcut markers.
         if (snap.inWorld && snap.slim.mapMarkers && poseValid_) {
             for (const auto& mk : *snap.slim.mapMarkers) {
                 if (mk.kind == MapMarkerKind::Area || mk.kind == MapMarkerKind::Unknown) continue;
                 const float dx = mk.x - poseX_, dz = mk.z - poseZ_;
                 if (!std::isfinite(dx) || !std::isfinite(dz)) continue;
-                if (std::hypot(dx, dz) > kRangeMeters) continue;
+                const float horiz = std::hypot(dx, dz);
+                if (horiz > kRangeMeters) continue;
                 const int px = cx + std::lround(dx * pxPerMeter);
                 const int py = cy - std::lround(dz * pxPerMeter);
                 if ((px - cx) * (px - cx) + (py - cy) * (py - cy) >= radius * radius) continue;
-                SlimIconId icon;
-                int size = S(14);
                 if (mk.kind == MapMarkerKind::Chest) {
                     if (!style.showChest) continue;
-                    icon = mk.looted ? SlimIconId::ChestLooted : SlimIconId::ChestUnlooted;
-                    size = S(16);
+                    const int r = S(6);
+                    if (mk.looted) {
+                        // Hollow azure square outline once the chest has been looted.
+                        HGDIOBJ oldBr = SelectObject(dc, GetStockObject(NULL_BRUSH));
+                        HPEN pen = CreatePen(PS_SOLID, std::max(1, S(1)), kSlimChestMarker);
+                        HGDIOBJ oldPen = SelectObject(dc, pen);
+                        Rectangle(dc, px - r, py - r, px + r + 1, py + r + 1);
+                        SelectObject(dc, oldPen);
+                        SelectObject(dc, oldBr);
+                        DeleteObject(pen);
+                    } else {
+                        DrawShapeRaw(dc, px, py, r + 1, RadarIconShape::Square, kSlimMarkerRim);
+                        DrawShapeRaw(dc, px, py, r, RadarIconShape::Square, kSlimChestMarker);
+                    }
                 } else if (mk.kind == MapMarkerKind::Vendor) {
                     if (!style.showVendor) continue;
-                    icon = SlimIconId::Vendor;
+                    DrawShapeMarker(dc, px, py, S(5), style.vendorShape, kSlimVendorMarker);
                 } else if (mk.kind == MapMarkerKind::Npc) {
                     if (!style.showNpc) continue;
-                    icon = SlimIconId::Npc;
+                    DrawShapeMarker(dc, px, py, S(5), style.npcShape, kSlimNpcMarker);
                 } else {
                     if (!style.showQuest) continue;
-                    icon = SlimIconId::QuestTarget;
-                    size = S(15);
+                    DrawShapeMarker(dc, px, py, S(6), style.questShape, kSlimQuestMarker);
                 }
-                DrawSlimIcon(dc, px, py, size, icon);
             }
         }
 
-        // Shortcut markers: one of four silhouettes x four states from the atlas.
+        // High-contrast shortcut markers.
         if (style.showShortcuts && snap.inWorld && snap.shortcuts && poseValid_) {
             for (const auto& sc : *snap.shortcuts) {
                 if (!std::isfinite(sc.distance) || sc.distance > kRangeMeters) continue;
@@ -225,29 +242,37 @@ public:
                 const float dz = absolute ? sc.z - poseZ_ : sc.dz;
                 const float horiz = std::hypot(dx, dz);
                 if (!std::isfinite(horiz)) continue;
-                const float scale = horiz > 0.0f ? std::min(pxPerMeter, (radius - S(8)) / horiz) : pxPerMeter;
+                const float scale = horiz > 0.0f ? std::min(pxPerMeter, (radius - S(7)) / horiz) : pxPerMeter;
                 const int px = cx + std::lround(dx * scale);
                 const int py = cy - std::lround(dz * scale);
                 if ((px - cx) * (px - cx) + (py - cy) * (py - cy) >= radius * radius) continue;
-                DrawSlimIcon(dc, px, py, S(15), ShortcutIconId(sc.kind, sc.isDisabled, sc.isOpen, sc.isReusable));
+
+                COLORREF col = kSlimMarkerClosed;
+                if (sc.isDisabled) col = kSlimMarkerLocked;
+                else if (sc.isOpen && sc.isReusable) col = kSlimMarkerReuse;
+                else if (sc.isOpen) col = kSlimMarkerOpen;
+
+                DrawMarker(dc, px, py, S(sc.isOpen ? 6 : 7), sc.isOpen, col);
             }
         }
 
-        // Finley (roaming merchant NPC): always-on star when within 120 m; a caged
-        // star while trapped. Not exposed in the marker config panel.
+
+        // Finley (roaming merchant NPC): always-on bright yellow star when within 120 m.
+        // Not exposed in the marker config panel.
         if (snap.inWorld && snap.finley.liveStateResolved && poseValid_) {
             const auto& fn = snap.finley;
             const bool hasSpot = (fn.state == FinleyState::Trapped) ||
                                  (fn.state == FinleyState::ActiveAtSpot && fn.activeSpotIndex >= 0);
             if (hasSpot && !(fn.x == 0.0f && fn.z == 0.0f)) {
                 const float dx = fn.x - poseX_, dz = fn.z - poseZ_;
-                if (std::isfinite(dx) && std::isfinite(dz) && std::hypot(dx, dz) <= kRangeMeters) {
-                    const int px = cx + std::lround(dx * pxPerMeter);
-                    const int py = cy - std::lround(dz * pxPerMeter);
-                    if ((px - cx) * (px - cx) + (py - cy) * (py - cy) < radius * radius) {
-                        DrawSlimIcon(dc, px, py, S(20),
-                                     fn.state == FinleyState::Trapped ? SlimIconId::FinleyTrapped
-                                                                      : SlimIconId::Finley);
+                if (std::isfinite(dx) && std::isfinite(dz)) {
+                    const float horiz = std::hypot(dx, dz);
+                    if (horiz <= kRangeMeters) {
+                        const int px = cx + std::lround(dx * pxPerMeter);
+                        const int py = cy - std::lround(dz * pxPerMeter);
+                        if ((px - cx) * (px - cx) + (py - cy) * (py - cy) < radius * radius) {
+                            DrawStar(dc, px, py, S(10), kSlimFinleyStar);
+                        }
                     }
                 }
             }
@@ -361,26 +386,75 @@ private:
         return ok;
     }
 
-    // 12 ShortcutKind values collapse into four silhouettes; four state columns
-    // encode closed / open one-shot / open reusable / disabled-locked.
-    static SlimIconId ShortcutIconId(ShortcutKind kind, bool disabled, bool open, bool reusable) {
-        int base = 0; // Door
-        switch (kind) {
-        case ShortcutKind::KickdownLadder:
-        case ShortcutKind::KickdownRope:
-            base = 4; break; // Ladder
-        case ShortcutKind::Drawbridge:
-            base = 8; break; // Bridge
-        case ShortcutKind::GateLever:
-        case ShortcutKind::BridgeLever:
-        case ShortcutKind::ElevatorLever:
-        case ShortcutKind::MechanismLever:
-        case ShortcutKind::PushCog:
-            base = 12; break; // Lever
-        default: break;
+    // Filled icon shape used for vendor / NPC / quest markers (user-selectable).
+    static void DrawShapeRaw(HDC dc, int cx, int cy, int r, RadarIconShape shape, COLORREF col) {
+        using namespace trainer::theme;
+        switch (shape) {
+        case RadarIconShape::Circle:
+            DrawCircle(dc, cx, cy, r, col);
+            break;
+        case RadarIconShape::Square:
+            FillSolidRect(dc, RECT{cx - r, cy - r, cx + r + 1, cy + r + 1}, col);
+            break;
+        case RadarIconShape::Triangle: {
+            const POINT tri[3] = {{cx, cy - r}, {cx + r, cy + r}, {cx - r, cy + r}};
+            HBRUSH br = CreateSolidBrush(col);
+            HPEN pen = CreatePen(PS_SOLID, 1, col);
+            HGDIOBJ ob = SelectObject(dc, br), op = SelectObject(dc, pen);
+            Polygon(dc, tri, 3);
+            SelectObject(dc, op);
+            SelectObject(dc, ob);
+            DeleteObject(pen);
+            DeleteObject(br);
+            break;
         }
-        const int state = disabled ? 3 : (open ? (reusable ? 2 : 1) : 0);
-        return static_cast<SlimIconId>(base + state);
+        case RadarIconShape::Diamond:
+        default:
+            DrawDiamond(dc, cx, cy, r + 1, col);
+            break;
+        }
+    }
+
+    static void DrawShapeMarker(HDC dc, int cx, int cy, int r, RadarIconShape shape, COLORREF col) {
+        DrawShapeRaw(dc, cx, cy, r + 2, shape, kSlimMarkerRim);
+        DrawShapeRaw(dc, cx, cy, r, shape, col);
+        if (r >= 4) DrawShapeRaw(dc, cx, cy, std::max(1, r - 3), shape, kSlimMarkerCore);
+    }
+
+    static void DrawStar(HDC dc, int cx, int cy, int r, COLORREF col) {
+        constexpr double kPi = 3.14159265358979323846;
+        auto fillPoly = [&](int radius, COLORREF c) {
+            POINT pts[10];
+            for (int i = 0; i < 10; ++i) {
+                const double a = -kPi / 2.0 + i * kPi / 5.0;
+                const double rr = (i % 2 == 0) ? static_cast<double>(radius) : static_cast<double>(radius) * 0.45;
+                pts[i].x = cx + static_cast<LONG>(std::lround(std::cos(a) * rr));
+                pts[i].y = cy + static_cast<LONG>(std::lround(std::sin(a) * rr));
+            }
+            HBRUSH br = CreateSolidBrush(c);
+            HPEN pen = CreatePen(PS_SOLID, 1, c);
+            HGDIOBJ ob = SelectObject(dc, br), op = SelectObject(dc, pen);
+            Polygon(dc, pts, 10);
+            SelectObject(dc, op);
+            SelectObject(dc, ob);
+            DeleteObject(pen);
+            DeleteObject(br);
+        };
+        fillPoly(r + 3, kSlimMarkerRim);
+        fillPoly(r, col);
+    }
+
+    static void DrawMarker(HDC dc, int cx, int cy, int r, bool open, COLORREF col) {
+        using namespace trainer::theme;
+        if (!open) {
+            DrawDiamond(dc, cx, cy, r + 2, kSlimMarkerRim);
+            DrawDiamond(dc, cx, cy, r + 1, col);
+            DrawDiamond(dc, cx, cy, std::max(1, r - 2), kSlimMarkerCore);
+        } else {
+            DrawCircle(dc, cx, cy, r + 2, kSlimMarkerRim);
+            DrawCircle(dc, cx, cy, r, col);
+            DrawCircle(dc, cx, cy, std::max(1, r - 3), kSlimMarkerCore);
+        }
     }
 
     static void DrawPlayerArrow(HDC dc, int cx, int cy, int half, float yaw) {
