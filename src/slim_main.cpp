@@ -1,7 +1,7 @@
 // ============================================================================
 // Copyright (c) 2026 MoonKnight (Venompool888 / venompool). All Rights Reserved.
 // NON-COMMERCIAL ATTRIBUTION LICENSE - 100% FREE / NOT FOR SALE.
-// Slim personal build (NRFW_SLIM_BUILD): lock HP, five-step parry window,
+// Slim personal build (NRFW_SLIM_BUILD): five-step parry window,
 // five-step exp/insight/gather multipliers, weather + time + vendor restock,
 // and a compact nearby-shortcut radar. Every other capability is compiled out.
 //
@@ -54,7 +54,7 @@ constexpr int MAP_CY = 150;
 constexpr int MAP_RADIUS = 136;
 constexpr int RIM_BTN_R = 14;       // circular rim buttons at 5/6/7/8 o'clock
 constexpr int RADAR_ROW_H = 21;
-constexpr int COMBAT_H = 152;
+constexpr int COMBAT_H = 120;
 constexpr int WORLD_H = 134;        // no radar toggle row (minimap is always visual)
 constexpr int CONTENT_H = COMBAT_H + WORLD_H;
 constexpr int MAPCFG_ROW_H = 30;
@@ -119,7 +119,6 @@ enum HitId : int {
     H_MM_QUEST,
     H_MM_AREA,
     H_MM_CHEST,
-    H_LOCK,
     H_PARRY,
     H_EXP,
     H_INSIGHT,
@@ -144,7 +143,6 @@ struct RadarRow {
 };
 
 struct SlimConfig {
-    bool lockHp = false;
     int parry = 0;
     int exp = 0;
     int insight = 0;
@@ -278,7 +276,6 @@ void LoadConfig() {
         for (size_t i = 0; i < n; ++i) text.push_back(static_cast<wchar_t>(static_cast<unsigned char>(buf[i])));
     }
     std::fclose(f);
-    g.cfg.lockHp = ReadInt(text, L"lockHp", 0, 0, 1) != 0;
     g.cfg.parry = ReadInt(text, L"parry", 0, 0, static_cast<int>(slim::kLevelCount) - 1);
     g.cfg.exp = ReadInt(text, L"exp", 0, 0, static_cast<int>(slim::kLevelCount) - 1);
     g.cfg.insight = ReadInt(text, L"insight", 0, 0, static_cast<int>(slim::kLevelCount) - 1);
@@ -331,12 +328,12 @@ std::string JsonEscapeUtf8(const std::wstring& s) {
 void SaveConfig() {
     char head[1024];
     const int n = std::snprintf(head, sizeof(head),
-        "{\n  \"lockHp\": %d,\n  \"parry\": %d,\n  \"exp\": %d,\n  \"insight\": %d,\n  \"gather\": %d,\n"
+        "{\n  \"parry\": %d,\n  \"exp\": %d,\n  \"insight\": %d,\n  \"gather\": %d,\n"
         "  \"weatherPreset\": %d,\n  \"timePreset\": %d,\n  \"radar\": %d,\n"
         "  \"posX\": %d,\n  \"posY\": %d,\n"
         "  \"mmShortcuts\": %d,\n  \"mmVendor\": %d,\n  \"mmNpc\": %d,\n  \"mmQuest\": %d,\n  \"mmArea\": %d,\n  \"mmChest\": %d,\n"
         "  \"updateManifestUrl\": \"",
-        g.cfg.lockHp ? 1 : 0, g.cfg.parry, g.cfg.exp, g.cfg.insight, g.cfg.gather,
+        g.cfg.parry, g.cfg.exp, g.cfg.insight, g.cfg.gather,
         g.cfg.weatherPreset, g.cfg.timePreset, g.cfg.radar ? 1 : 0, g.cfg.posX, g.cfg.posY,
         g.cfg.mmShortcuts ? 1 : 0, g.cfg.mmVendor ? 1 : 0, g.cfg.mmNpc ? 1 : 0,
         g.cfg.mmQuest ? 1 : 0, g.cfg.mmArea ? 1 : 0, g.cfg.mmChest ? 1 : 0);
@@ -437,7 +434,8 @@ void SendSlimMerits(const LiveSnapshot& s) {
     if (!s.inWorld || !s.writeAllowed || s.worldRevision == 0) return;
     const uint64_t rev = s.worldRevision;
 
-    if (g.cfg.lockHp != s.lockHp) g.engine->SetLockHp(rev, g.cfg.lockHp);
+    // Lock HP is removed from slim; clear any stale state left by an older config.
+    if (s.lockHp) g.engine->SetLockHp(rev, false);
 
     const float wantParry = slim::kParryLevels[g.cfg.parry];
     if (s.qol.parryWindowAvailable && std::fabs(s.qol.parryWindowMultiplier - wantParry) > 0.01f) {
@@ -527,8 +525,9 @@ Layout ComputeLayout() {
         y += L.listH;
     }
     if (g.showSettings) {
-        L.settings = Sc(0, y, WIN_W, y + CONTENT_H);
-        y += CONTENT_H;
+        const int settingsH = (g.snap.connected && g.snap.inWorld) ? CONTENT_H : 44;
+        L.settings = Sc(0, y, WIN_W, y + settingsH);
+        y += settingsH;
     }
     L.totalH = y;
     return L;
@@ -645,18 +644,6 @@ void DrawCloseIcon(HDC dc, int cx, int cy, COLORREF col, int radius = 0) {
 void DrawCombatBlock(HDC dc, const RECT& c) {
     const int left = c.left, right = c.right;
     int y = c.top + S(4);
-    const bool personal = g.snap.inWorld && g.snap.writeAllowed;
-
-    // Lock HP row (switch)
-    {
-        RECT row{left, y, right, y + S(28)};
-        RECT lrc{left + S(4), row.top, right - S(48), row.bottom};
-        DrawText1(dc, L"锁血", lrc, g.fBody, personal ? kTextPrimary : kCtlTextOff, DT_LEFT);
-        RECT swrc{right - S(36), row.top + S(4), right, row.top + S(24)};
-        DrawSwitch(dc, swrc, g.cfg.lockHp, personal);
-        AddHit(H_LOCK, row, 0, personal);
-    }
-    y += S(28) + S(4);
 
     struct RowDef {
         int hitId;
@@ -845,7 +832,20 @@ void DrawMapCfgPanel(HDC dc, const RECT& c) {
     row(L"玩家", true, -1, {G::Player});
 }
 
+// Text drawn with a soft dark 1px outline (dark RGB -> half-opaque shadow) beneath
+// the opaque foreground, so the map stays readable directly over any game scene.
+void DrawTextShadowed(HDC dc, const std::wstring& text, RECT rc, HFONT font, COLORREF color, UINT flags);
+
+// Shared waiting notice for the shortcut list and settings panels before entering a realm.
+bool DrawWaitingNotice(HDC dc, const RECT& panel) {
+    if (g.snap.connected && g.snap.inWorld) return false;
+    const wchar_t* msg = g.snap.connected ? L"等待进入世界" : L"未连接游戏";
+    DrawTextShadowed(dc, msg, panel, g.fSmall, kCtlLabel, DT_CENTER);
+    return true;
+}
+
 void DrawSettings(HDC dc, const RECT& c) {
+    if (DrawWaitingNotice(dc, c)) return;
     // Plate appears only while the pointer is over this panel.
     if (CursorInRect(c)) FillSolidRect(dc, c, kRadarWell);
     const RECT combat{c.left, c.top, c.right, c.top + S(COMBAT_H)};
@@ -854,8 +854,6 @@ void DrawSettings(HDC dc, const RECT& c) {
     DrawWorldBlock(dc, world);
 }
 
-// Text drawn with a soft dark 1px outline (dark RGB -> half-opaque shadow) beneath
-// the opaque foreground, so the map stays readable directly over any game scene.
 void DrawTextShadowed(HDC dc, const std::wstring& text, RECT rc, HFONT font, COLORREF color, UINT flags) {
     const int d = S(1);
     const COLORREF shadow = RGB(0x22, 0x22, 0x22);
@@ -1122,10 +1120,9 @@ void DrawListPanel(HDC dc, const RECT& panel) {
     const int total = static_cast<int>(g.rows.size());
 
     if (total == 0) {
+        if (DrawWaitingNotice(dc, panel)) return;
         std::wstring msg;
-        if (!g.snap.connected) msg = L"未连接游戏";
-        else if (!g.snap.inWorld) msg = L"等待进入世界";
-        else if (!g.snap.realmWriteAllowed) msg = L"共享 / 联机模式 · 雷达不可用";
+        if (!g.snap.realmWriteAllowed) msg = L"共享 / 联机模式 · 雷达不可用";
         else if (!g.snap.shortcuts) msg = L"雷达初始化中…";
         else msg = L"120 米内没有捷径";
         DrawTextShadowed(dc, msg, panel, g.fSmall, kCtlLabel, DT_CENTER);
@@ -1321,10 +1318,6 @@ void Activate(int id, int arg) {
     } else if (id == H_CLOSE) {
         PostMessageW(g.hwnd, WM_CLOSE, 0, 0);
         return;
-    } else if (id == H_LOCK) {
-        g.cfg.lockHp = !g.cfg.lockHp;
-        SaveConfig();
-        if (snap.inWorld && snap.writeAllowed) g.engine->SetLockHp(snap.worldRevision, g.cfg.lockHp);
     } else if (id == H_PARRY) {
         g.cfg.parry = std::clamp(arg, 0, static_cast<int>(slim::kLevelCount) - 1);
         SaveConfig();
@@ -1497,6 +1490,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 slim::diag::Log(L"ENGINE", L"inWorld=%d rev=%llu access=%d", inWorld,
                                 static_cast<unsigned long long>(g.snap.worldRevision),
                                 static_cast<int>(g.snap.accessMode));
+                if (g.showSettings) ResizeToContent();
             }
             SyncMenuVisibility();
             if (!g.menuHidden && g.topmost) {
