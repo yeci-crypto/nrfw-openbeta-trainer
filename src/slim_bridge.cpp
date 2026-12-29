@@ -86,6 +86,9 @@ struct OverlayReader {
     int32_t offMsgId = 0x18;                  // LocalizedMessage.Id
     int32_t offMsgEnglish = 0x28;             // LocalizedMessage.English
     int32_t offMsgChinese = 0x60;             // LocalizedMessage.SimplifiedChinese
+    // UI-sourced markers (MapMarkersAggregator) and the merged output list are
+    // kept separate: merging Quantum chests must never feed back into the source.
+    SharedMapMarkerList cachedUiMarkers{};
     SharedMapMarkerList cachedMapMarkers{};
     uint64_t mapMarkersRevision = 0;
     uint64_t lastMapMarkersHash = 0;
@@ -146,7 +149,9 @@ struct OverlayReader {
         offMsgId = 0x18;
         offMsgEnglish = 0x28;
         offMsgChinese = 0x60;
+        cachedUiMarkers.reset();
         cachedMapMarkers.reset();
+        cachedQuantumChests.clear();
         ++mapMarkersRevision;
         lastMapMarkersHash = 0;
         lastMapMarkerScanMs = 0;
@@ -536,10 +541,10 @@ struct OverlayReader {
         }
         if (h != lastMapMarkersHash) {
             lastMapMarkersHash = h;
-            cachedMapMarkers = list;
+            cachedUiMarkers = list;
             ++mapMarkersRevision;
-        } else if (!cachedMapMarkers) {
-            cachedMapMarkers = list;
+        } else if (!cachedUiMarkers) {
+            cachedUiMarkers = list;
         }
     }
 
@@ -701,7 +706,7 @@ void ReadOverlayState(const ProcessMemory& proc, const Il2CppResolver& il2cpp,
         r.RefreshMapMarkers(proc, il2cpp);
         r.RefreshQuantumChests(proc, il2cpp, world);
         auto merged = std::make_shared<std::vector<MapMarkerSnapshot>>();
-        if (r.cachedMapMarkers) *merged = *r.cachedMapMarkers;
+        if (r.cachedUiMarkers) *merged = *r.cachedUiMarkers;
         for (const auto& chest : r.cachedQuantumChests) merged->push_back(chest);
         r.cachedMapMarkers = merged;
         ++r.mapMarkersRevision;
