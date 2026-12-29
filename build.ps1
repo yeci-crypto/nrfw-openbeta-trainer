@@ -289,6 +289,7 @@ if ($Slim) {
         (Join-Path $SrcDir "slim_autoupdate.cpp"),
         (Join-Path $SrcDir "slim_bridge.cpp"),
         (Join-Path $SrcDir "slim_diag.cpp"),
+        (Join-Path $SrcDir "slim_icons.cpp"),
         (Join-Path $SrcDir "slim_main.cpp")
     )
 } else {
