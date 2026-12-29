@@ -20,6 +20,7 @@ enum class MapMarkerKind : uint8_t {
     Npc,     // activities.npc.*
     Quest,   // questTitle / quest targets
     Area,    // ShowCircle / .bounties.* (radius in meters)
+    Chest,   // unique portal-activation chest (Quantum entity, read-only)
 };
 
 struct MapMarkerSnapshot {
@@ -46,6 +47,7 @@ struct RadarMarkerStyle {
     bool showNpc = true;
     bool showQuest = true;
     bool showArea = true;
+    bool showChest = true;
     RadarIconShape vendorShape = RadarIconShape::Square;
     RadarIconShape npcShape = RadarIconShape::Circle;
     RadarIconShape questShape = RadarIconShape::Diamond;

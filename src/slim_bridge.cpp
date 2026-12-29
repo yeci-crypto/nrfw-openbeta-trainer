@@ -13,7 +13,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace nrfw::slim {
@@ -540,6 +542,139 @@ struct OverlayReader {
             cachedMapMarkers = list;
         }
     }
+
+    // Unique portal-activation chest (one per scene). Identified purely by the
+    // Quantum ECS component/field signature observed in the live Open Beta build:
+    // Container + LootContainer + Interactable + RespawnableEntity +
+    // LocalTransform, plus ContainerComponent.+0x0C != 0. Coordinates come from
+    // TransformComponent's FPVector (FP / 65536 = meters). A chest whose
+    // LootContainerComponent bytes are all zero has already been looted and is
+    // omitted. Read-only: no writes to the game process.
+    std::vector<MapMarkerSnapshot> cachedQuantumChests{};
+
+    static int32_t FindComponentId(const std::unordered_map<std::string, int32_t>& nameToId,
+                                   const char* name) {
+        auto it = nameToId.find(name);
+        return it == nameToId.end() ? 0 : it->second;
+    }
+
+    void RefreshQuantumChests(const ProcessMemory& proc, const Il2CppResolver& il2cpp,
+                              const OverlayWorldView& world) {
+        cachedQuantumChests.clear();
+        const uintptr_t vf = world.viewFrame;
+        uintptr_t sh = 0, session = 0, game = 0, frames = 0, frame = 0;
+        if (!ProcessMemory::IsValidUserAddress(vf) ||
+            !proc.ReadPointer(vf + 0x1B0, sh) || !ProcessMemory::IsValidUserAddress(sh) ||
+            !proc.ReadPointer(sh + 0x28, session) || !ProcessMemory::IsValidUserAddress(session) ||
+            !proc.ReadPointer(session + 0x448, game) || !ProcessMemory::IsValidUserAddress(game) ||
+            !proc.ReadPointer(game + 0x10, frames) || !ProcessMemory::IsValidUserAddress(frames) ||
+            !proc.ReadPointer(frames + 0x10, frame) || !ProcessMemory::IsValidUserAddress(frame)) return;
+        int32_t cap = 0, ssLen = 0;
+        uintptr_t pSparse = 0;
+        proc.Read<int32_t>(frame + 0x94, cap);
+        proc.ReadPointer(frame + 0xC8, pSparse);
+        proc.Read<int32_t>(frame + 0xD0, ssLen);
+        if (!ProcessMemory::IsValidUserAddress(pSparse) || ssLen <= 0 || ssLen > 4096 ||
+            cap <= 0 || cap > 20000) return;
+
+        std::unordered_map<std::string, int32_t> nameToId;
+        const uintptr_t ctid = FindClassOf(proc, il2cpp, "Quantum.Engine.dll", "Quantum", "ComponentTypeId");
+        if (!ctid) return;
+        il2cpp.ReadComponentTypeIds(proc, ctid, nameToId);
+        const int32_t cidContainer = FindComponentId(nameToId, "ContainerComponent");
+        const int32_t cidLoot = FindComponentId(nameToId, "LootContainerComponent");
+        const int32_t cidInteract = FindComponentId(nameToId, "InteractableComponent");
+        const int32_t cidRespawn = FindComponentId(nameToId, "RespawnableEntityComponent");
+        const int32_t cidTransform = FindComponentId(nameToId, "TransformComponent");
+        const int32_t cidLocalTransform = FindComponentId(nameToId, "LocalTransformComponent");
+        if (cidContainer <= 0 || cidLoot <= 0 || cidInteract <= 0 ||
+            cidRespawn <= 0 || cidTransform <= 0 || cidLocalTransform <= 0 ||
+            cidContainer >= ssLen || cidLoot >= ssLen || cidInteract >= ssLen ||
+            cidRespawn >= ssLen || cidTransform >= ssLen || cidLocalTransform >= ssLen) return;
+
+        auto scan = [&](int32_t cid, const std::function<void(int32_t, const uint8_t*, int32_t)>& fn) {
+            uint8_t s[0x60] = {};
+            if (!proc.ReadBytes(pSparse + static_cast<size_t>(cid) * 0x60, s, sizeof(s))) return;
+            int32_t compId = 0, stride = 0, blockCap = 0, blockOffset = 0;
+            uintptr_t blockArr = 0;
+            int32_t blockArrCount = 0, count = 0;
+            std::memcpy(&compId, s + 0x00, 4);
+            std::memcpy(&stride, s + 0x04, 4);
+            std::memcpy(&blockCap, s + 0x0C, 4);
+            std::memcpy(&blockOffset, s + 0x14, 4);
+            std::memcpy(&blockArr, s + 0x38, 8);
+            std::memcpy(&blockArrCount, s + 0x40, 4);
+            std::memcpy(&count, s + 0x50, 4);
+            if (compId != cid || stride <= 0 || stride > 8192 || blockCap <= 0 || blockCap > 1024 ||
+                count <= 0 || count > 20000 || blockArrCount <= 0 || blockArrCount > 4096 ||
+                !ProcessMemory::IsValidUserAddress(blockArr)) return;
+            for (int32_t bi = 0; bi < blockArrCount; ++bi) {
+                const int32_t blockStart = bi * blockCap;
+                if (blockStart >= count) break;
+                uintptr_t bp = 0;
+                if (!proc.ReadPointer(blockArr + static_cast<size_t>(bi) * 8, bp) ||
+                    !ProcessMemory::IsValidUserAddress(bp)) continue;
+                const int32_t slots = std::min(blockCap, count - blockStart);
+                const size_t entsBytes = static_cast<size_t>(slots) * 8;
+                const size_t compsBytes = static_cast<size_t>(slots) * static_cast<size_t>(stride);
+                size_t off = static_cast<size_t>(blockOffset);
+                if (off < entsBytes || off > entsBytes + 4096 || off + compsBytes > 262144) off = entsBytes;
+                std::vector<uint8_t> raw(off + compsBytes);
+                if (!proc.ReadBytes(bp, raw.data(), raw.size())) continue;
+                for (int32_t k = 0; k < slots; ++k) {
+                    int32_t ei = 0;
+                    std::memcpy(&ei, raw.data() + static_cast<size_t>(k) * 8, 4);
+                    if (ei < 0 || ei >= cap) continue;
+                    fn(ei, raw.data() + off + static_cast<size_t>(k) * static_cast<size_t>(stride), stride);
+                }
+            }
+        };
+
+        std::vector<uint8_t> mContainer(cap, 0), mLoot(cap, 0), mInteract(cap, 0),
+                              mRespawn(cap, 0), mLocalTransform(cap, 0),
+                              containerFlag(cap, 0), lootNonEmpty(cap, 0), hasTransform(cap, 0);
+        std::vector<float> chestX(cap, 0.0f), chestZ(cap, 0.0f);
+
+        scan(cidContainer, [&](int32_t ei, const uint8_t* p, int32_t stride) {
+            mContainer[ei] = 1;
+            int32_t flag = 0;
+            if (stride >= 16) std::memcpy(&flag, p + 12, 4);
+            if (flag != 0) containerFlag[ei] = 1;
+        });
+        scan(cidInteract,      [&](int32_t ei, const uint8_t*, int32_t) { mInteract[ei] = 1; });
+        scan(cidRespawn,       [&](int32_t ei, const uint8_t*, int32_t) { mRespawn[ei] = 1; });
+        scan(cidLocalTransform,[&](int32_t ei, const uint8_t*, int32_t) { mLocalTransform[ei] = 1; });
+        scan(cidLoot, [&](int32_t ei, const uint8_t* p, int32_t stride) {
+            mLoot[ei] = 1;
+            for (int32_t b = 0; b < stride; ++b) {
+                if (p[b] != 0) { lootNonEmpty[ei] = 1; break; }
+            }
+        });
+        scan(cidTransform, [&](int32_t ei, const uint8_t* p, int32_t stride) {
+            if (stride < 12) return;
+            int32_t fp[3] = {};
+            std::memcpy(fp, p, sizeof(fp));
+            const float x = static_cast<float>(fp[0]) / 65536.0f;
+            const float z = static_cast<float>(fp[2]) / 65536.0f;
+            if (!std::isfinite(x) || !std::isfinite(z)) return;
+            hasTransform[ei] = 1;
+            chestX[ei] = x;
+            chestZ[ei] = z;
+        });
+
+        for (int32_t ei = 0; ei < cap; ++ei) {
+            if (!mContainer[ei] || !mLoot[ei] || !mInteract[ei] || !mRespawn[ei] ||
+                !containerFlag[ei] || !mLocalTransform[ei] || !hasTransform[ei]) continue;
+            if (!lootNonEmpty[ei]) continue;
+            MapMarkerSnapshot mk{};
+            mk.kind = MapMarkerKind::Chest;
+            mk.x = chestX[ei];
+            mk.z = chestZ[ei];
+            mk.id = "portal.chest";
+            cachedQuantumChests.push_back(std::move(mk));
+        }
+    }
+
 };
 
 OverlayReader& Instance() {
@@ -563,6 +698,12 @@ void ReadOverlayState(const ProcessMemory& proc, const Il2CppResolver& il2cpp,
     if (r.lastMapMarkerScanMs == 0 || nowMs - r.lastMapMarkerScanMs >= 900) {
         r.lastMapMarkerScanMs = nowMs;
         r.RefreshMapMarkers(proc, il2cpp);
+        r.RefreshQuantumChests(proc, il2cpp, world);
+        auto merged = std::make_shared<std::vector<MapMarkerSnapshot>>();
+        if (r.cachedMapMarkers) *merged = *r.cachedMapMarkers;
+        for (const auto& chest : r.cachedQuantumChests) merged->push_back(chest);
+        r.cachedMapMarkers = merged;
+        ++r.mapMarkersRevision;
     }
     out.mapMarkers = r.cachedMapMarkers;
     out.mapMarkersRevision = r.mapMarkersRevision;

@@ -58,7 +58,7 @@ constexpr int COMBAT_H = 152;
 constexpr int WORLD_H = 134;        // no radar toggle row (minimap is always visual)
 constexpr int CONTENT_H = COMBAT_H + WORLD_H;
 constexpr int MAPCFG_ROW_H = 30;
-constexpr int MAPCFG_H = 8 + 5 * MAPCFG_ROW_H + 4; // minimap marker config panel
+constexpr int MAPCFG_H = 8 + 6 * MAPCFG_ROW_H + 4; // minimap marker config panel
 constexpr int kNoPos = -100000;
 constexpr int kTimePresetCount = 5;
 constexpr int kWeatherChoiceCount = 5;
@@ -118,6 +118,7 @@ enum HitId : int {
     H_MM_NPC,
     H_MM_QUEST,
     H_MM_AREA,
+    H_MM_CHEST,
     H_MM_VENDOR_ICON,
     H_MM_NPC_ICON,
     H_MM_QUEST_ICON,
@@ -162,6 +163,7 @@ struct SlimConfig {
     bool mmNpc = true;
     bool mmQuest = true;
     bool mmArea = true;
+    bool mmChest = true;
     int vendorIcon = 2;
     int npcIcon = 1;
     int questIcon = 0;
@@ -298,6 +300,7 @@ void LoadConfig() {
     g.cfg.mmNpc = ReadInt(text, L"mmNpc", 1, 0, 1) != 0;
     g.cfg.mmQuest = ReadInt(text, L"mmQuest", 1, 0, 1) != 0;
     g.cfg.mmArea = ReadInt(text, L"mmArea", 1, 0, 1) != 0;
+    g.cfg.mmChest = ReadInt(text, L"mmChest", 1, 0, 1) != 0;
     g.cfg.vendorIcon = ReadInt(text, L"vendorIcon", 2, 0, 3);
     g.cfg.npcIcon = ReadInt(text, L"npcIcon", 1, 0, 3);
     g.cfg.questIcon = ReadInt(text, L"questIcon", 0, 0, 3);
@@ -340,12 +343,12 @@ void SaveConfig() {
         "{\n  \"lockHp\": %d,\n  \"parry\": %d,\n  \"exp\": %d,\n  \"insight\": %d,\n  \"gather\": %d,\n"
         "  \"weatherPreset\": %d,\n  \"timePreset\": %d,\n  \"radar\": %d,\n"
         "  \"posX\": %d,\n  \"posY\": %d,\n"
-        "  \"mmShortcuts\": %d,\n  \"mmVendor\": %d,\n  \"mmNpc\": %d,\n  \"mmQuest\": %d,\n  \"mmArea\": %d,\n"
+        "  \"mmShortcuts\": %d,\n  \"mmVendor\": %d,\n  \"mmNpc\": %d,\n  \"mmQuest\": %d,\n  \"mmArea\": %d,\n  \"mmChest\": %d,\n"
         "  \"vendorIcon\": %d,\n  \"npcIcon\": %d,\n  \"questIcon\": %d,\n  \"updateManifestUrl\": \"",
         g.cfg.lockHp ? 1 : 0, g.cfg.parry, g.cfg.exp, g.cfg.insight, g.cfg.gather,
         g.cfg.weatherPreset, g.cfg.timePreset, g.cfg.radar ? 1 : 0, g.cfg.posX, g.cfg.posY,
         g.cfg.mmShortcuts ? 1 : 0, g.cfg.mmVendor ? 1 : 0, g.cfg.mmNpc ? 1 : 0,
-        g.cfg.mmQuest ? 1 : 0, g.cfg.mmArea ? 1 : 0,
+        g.cfg.mmQuest ? 1 : 0, g.cfg.mmArea ? 1 : 0, g.cfg.mmChest ? 1 : 0,
         g.cfg.vendorIcon, g.cfg.npcIcon, g.cfg.questIcon);
     if (n <= 0) return;
     std::string body(head, static_cast<size_t>(n));
@@ -850,6 +853,7 @@ RadarMarkerStyle CurrentMarkerStyle() {
     st.showNpc = g.cfg.mmNpc;
     st.showQuest = g.cfg.mmQuest;
     st.showArea = g.cfg.mmArea;
+    st.showChest = g.cfg.mmChest;
     st.vendorShape = static_cast<RadarIconShape>(std::clamp(g.cfg.vendorIcon, 0, 3));
     st.npcShape = static_cast<RadarIconShape>(std::clamp(g.cfg.npcIcon, 0, 3));
     st.questShape = static_cast<RadarIconShape>(std::clamp(g.cfg.questIcon, 0, 3));
@@ -890,6 +894,7 @@ void DrawMapCfgPanel(HDC dc, const RECT& c) {
     shapeRow(L"任务NPC", g.cfg.mmNpc, g.cfg.npcIcon, H_MM_NPC, H_MM_NPC_ICON);
     shapeRow(L"任务目标", g.cfg.mmQuest, g.cfg.questIcon, H_MM_QUEST, H_MM_QUEST_ICON);
     switchRow(L"任务区域", g.cfg.mmArea, H_MM_AREA);
+    switchRow(L"传送门宝箱", g.cfg.mmChest, H_MM_CHEST);
 }
 
 void DrawSettings(HDC dc, const RECT& c) {
@@ -1357,6 +1362,9 @@ void Activate(int id, int arg) {
         SaveConfig();
     } else if (id == H_MM_AREA) {
         g.cfg.mmArea = !g.cfg.mmArea;
+        SaveConfig();
+    } else if (id == H_MM_CHEST) {
+        g.cfg.mmChest = !g.cfg.mmChest;
         SaveConfig();
     } else if (id == H_MM_VENDOR_ICON) {
         g.cfg.vendorIcon = std::clamp(arg, 0, 3);

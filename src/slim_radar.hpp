@@ -35,6 +35,7 @@ constexpr COLORREF kSlimVendorMarker = RGB(0xFF, 0xB4, 0x2E); // warm gold squar
 constexpr COLORREF kSlimNpcMarker    = RGB(0xFF, 0xE8, 0x6B); // bright yellow circle - quest/activity NPC
 constexpr COLORREF kSlimQuestMarker  = RGB(0xFF, 0x6A, 0xD8); // magenta diamond - quest target
 constexpr COLORREF kSlimAreaMarker   = RGB(0xFF, 0x7A, 0xD6); // magenta hatch/outline - quest area
+constexpr COLORREF kSlimChestMarker  = RGB(0x3D, 0xB8, 0xFF); // azure blue square - portal chest
 constexpr COLORREF kSlimFinleyStar   = RGB(0xFF, 0xE2, 0x3D); // bright yellow star - Finley NPC (not configurable)
 constexpr COLORREF kSlimMapBackdrop  = RGB(0x12, 0x11, 0x10);
 constexpr COLORREF kSlimRingColor    = RGB(0xE6, 0xEF, 0xF5);
@@ -203,7 +204,10 @@ public:
                 const int px = cx + std::lround(dx * pxPerMeter);
                 const int py = cy - std::lround(dz * pxPerMeter);
                 if ((px - cx) * (px - cx) + (py - cy) * (py - cy) >= radius * radius) continue;
-                if (mk.kind == MapMarkerKind::Vendor) {
+                if (mk.kind == MapMarkerKind::Chest) {
+                    if (!style.showChest) continue;
+                    DrawShapeMarker(dc, px, py, S(6), RadarIconShape::Square, kSlimChestMarker);
+                } else if (mk.kind == MapMarkerKind::Vendor) {
                     if (!style.showVendor) continue;
                     DrawShapeMarker(dc, px, py, S(5), style.vendorShape, kSlimVendorMarker);
                 } else if (mk.kind == MapMarkerKind::Npc) {
