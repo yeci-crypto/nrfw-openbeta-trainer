@@ -58,6 +58,8 @@ struct SlimOverlayState {
     bool playerMenuOpen = false;
     // True while a cinematic / nano-cinematic / vignette timeline is playing.
     bool cinematicPlaying = false;
+    // True while the game is showing a loading screen (room / area transitions).
+    bool loadingScreen = false;
     // Vendors / quest NPCs / quest targets / quest areas from MapMarkersAggregator.
     SharedMapMarkerList mapMarkers;
     uint64_t mapMarkersRevision = 0;

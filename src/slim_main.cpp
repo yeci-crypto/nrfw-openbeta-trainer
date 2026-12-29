@@ -190,6 +190,7 @@ struct App {
     bool showMapCfg = false;
     bool mouseInside = false;
     bool menuHidden = false;
+    bool everInWorld = false; // hide during later scene transitions / loading too
     int cursorX = -1;
     int cursorY = -1;
     HWND prevForeground = nullptr; // window focused before clicking the overlay
@@ -1461,14 +1462,19 @@ void RestorePreviousFocus() {
 }
 
 // Hides the whole overlay while any in-game player menu (inventory, map, trade,
-// vendor, enchant, repair, crafting...) is open; restores it when closed.
+// vendor, enchant, repair, crafting...), cinematic or loading screen is active;
+// restores it when the game returns to normal gameplay.
 void SyncMenuVisibility() {
     if (!g.hwnd) return;
-    const bool hide = g.snap.inWorld && (g.snap.slim.playerMenuOpen || g.snap.slim.cinematicPlaying);
+    const bool transitioningOut = g.snap.connected && g.everInWorld && !g.snap.inWorld;
+    const bool hide = g.snap.connected &&
+                      (g.snap.slim.loadingScreen || transitioningOut ||
+                       (g.snap.inWorld && (g.snap.slim.playerMenuOpen || g.snap.slim.cinematicPlaying)));
     if (hide == g.menuHidden) return;
     g.menuHidden = hide;
-    slim::diag::Log(L"UI", L"menu=%d cinematic=%d -> overlay %ls",
+    slim::diag::Log(L"UI", L"menu=%d cinematic=%d loading=%d inWorld=%d -> overlay %ls",
                     g.snap.slim.playerMenuOpen ? 1 : 0, g.snap.slim.cinematicPlaying ? 1 : 0,
+                    g.snap.slim.loadingScreen ? 1 : 0, g.snap.inWorld ? 1 : 0,
                     hide ? L"hidden" : L"shown");
     if (hide) {
         g.mouseInside = false;
@@ -1537,6 +1543,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 lastConn = conn;
                 slim::diag::Log(L"ENGINE", L"connected=%d status=%ls", conn, g.snap.statusMessage.c_str());
             }
+            if (g.snap.inWorld) g.everInWorld = true;
             const int inWorld = g.snap.inWorld ? 1 : 0;
             if (inWorld != lastWorld) {
                 lastWorld = inWorld;

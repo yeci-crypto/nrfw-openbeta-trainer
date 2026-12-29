@@ -56,6 +56,18 @@ struct OverlayReader {
     int32_t offIsNanoCinematic = 0x48;             // CinematicTimelineAPI.IsNanoCinematic
     int32_t offVignettePlayingLocally = 0x49;      // CinematicTimelineAPI.VignettePlayingLocally
 
+    // Loading screen: ViewFrame.LoadingScreen -> Moon.LoadingScreen.LoadingScreenAPI.
+    bool loadingResolved = false;
+    ULONGLONG loadingLastResolveMs = 0;
+    uintptr_t loadingApiClass = 0;
+    int32_t offViewFrameLoadingScreen = 0x228;      // ViewFrame.LoadingScreen
+    int32_t offLoadingFinished = 0x68;              // LoadingScreenAPI.LoadingFinished
+    int32_t offLoadingInitComplete = 0x69;          // LoadingScreenAPI.InitializationComplete
+    int32_t offLoadingCalculatingProgress = 0x3C;   // LoadingScreenAPI.CalculatingProgress
+    int32_t offLoadingAsyncInit = 0xA8;             // LoadingScreenAPI.AsyncInitializerInProgress
+    int32_t offLoadingFadeActive = 0xB8;            // LoadingScreenAPI.FadeActive
+    int32_t offLoadingCurrentData = 0xC0;           // LoadingScreenAPI.CurrentLoadingScreenData
+
     // World map markers: SessionViewBinding -> m_mapMarkersAggregator -> MapMarkers.
     bool mapMarkerResolved = false;
     ULONGLONG mapMarkerLastResolveMs = 0;
@@ -107,6 +119,16 @@ struct OverlayReader {
         offCinematicRef = 0x40;
         offIsNanoCinematic = 0x48;
         offVignettePlayingLocally = 0x49;
+        loadingResolved = false;
+        loadingLastResolveMs = 0;
+        loadingApiClass = 0;
+        offViewFrameLoadingScreen = 0x228;
+        offLoadingFinished = 0x68;
+        offLoadingInitComplete = 0x69;
+        offLoadingCalculatingProgress = 0x3C;
+        offLoadingAsyncInit = 0xA8;
+        offLoadingFadeActive = 0xB8;
+        offLoadingCurrentData = 0xC0;
         mapMarkerResolved = false;
         mapMarkerLastResolveMs = 0;
         mapMarkerBindingClass = 0;
@@ -232,6 +254,55 @@ struct OverlayReader {
         if (proc.Read<uint8_t>(api + static_cast<size_t>(offVignettePlayingLocally), vignette) && vignette != 0)
             return true;
         return false;
+    }
+
+    bool EnsureLoadingScreenResolved(const ProcessMemory& proc, const Il2CppResolver& il2cpp) {
+        if (loadingResolved) return true;
+        const ULONGLONG now = GetTickCount64();
+        if (loadingLastResolveMs != 0 && now - loadingLastResolveMs < 1000) return false;
+        loadingLastResolveMs = now;
+        if (!il2cpp.IsInitialized()) return false;
+        if (viewFrameClass == 0)
+            viewFrameClass = FindClassOf(proc, il2cpp, "__forsaken.dll", "Moon.TheLoop", "ViewFrame");
+        if (loadingApiClass == 0)
+            loadingApiClass = FindClassOf(proc, il2cpp, "__forsaken.dll", "Moon.LoadingScreen", "LoadingScreenAPI");
+        if (viewFrameClass == 0 || loadingApiClass == 0) return false;
+        int32_t dyn = 0;
+        auto pick = [&](uintptr_t klass, const char* field, int32_t& target, int32_t lo, int32_t hi) {
+            if (il2cpp.GetFieldOffset(proc, klass, field, dyn, true) && dyn >= lo && dyn <= hi)
+                target = dyn;
+        };
+        pick(viewFrameClass, "LoadingScreen", offViewFrameLoadingScreen, 0x10, 0x1000);
+        pick(loadingApiClass, "LoadingFinished", offLoadingFinished, 0x10, 0x200);
+        pick(loadingApiClass, "InitializationComplete", offLoadingInitComplete, 0x10, 0x200);
+        pick(loadingApiClass, "CalculatingProgress", offLoadingCalculatingProgress, 0x10, 0x200);
+        pick(loadingApiClass, "AsyncInitializerInProgress", offLoadingAsyncInit, 0x10, 0x200);
+        pick(loadingApiClass, "FadeActive", offLoadingFadeActive, 0x10, 0x200);
+        pick(loadingApiClass, "CurrentLoadingScreenData", offLoadingCurrentData, 0x10, 0x200);
+        loadingResolved = true;
+        return true;
+    }
+
+    bool ReadLoadingScreenActive(const ProcessMemory& proc, const Il2CppResolver& il2cpp,
+                                 const OverlayWorldView& world) {
+        if (!world.viewFrame || !EnsureLoadingScreenResolved(proc, il2cpp)) return false;
+        uintptr_t api = 0;
+        if (!proc.ReadPointer(world.viewFrame + static_cast<size_t>(offViewFrameLoadingScreen), api) ||
+            api < 0x10000 || !ProcessMemory::IsValidUserAddress(api)) {
+            return false;
+        }
+        uintptr_t klass = 0;
+        if (!proc.ReadPointer(api, klass) || klass != loadingApiClass) return false;
+        uint8_t finished = 1, initComplete = 1, calculating = 0, asyncInit = 0, fadeActive = 0;
+        uintptr_t currentData = 0;
+        proc.Read<uint8_t>(api + static_cast<size_t>(offLoadingFinished), finished);
+        proc.Read<uint8_t>(api + static_cast<size_t>(offLoadingInitComplete), initComplete);
+        proc.Read<uint8_t>(api + static_cast<size_t>(offLoadingCalculatingProgress), calculating);
+        proc.Read<uint8_t>(api + static_cast<size_t>(offLoadingAsyncInit), asyncInit);
+        proc.Read<uint8_t>(api + static_cast<size_t>(offLoadingFadeActive), fadeActive);
+        proc.ReadPointer(api + static_cast<size_t>(offLoadingCurrentData), currentData);
+        return finished == 0 || initComplete == 0 || calculating != 0 || asyncInit != 0 ||
+               fadeActive != 0 || currentData != 0;
     }
 
     bool ReadPlayerMenuOpen(const ProcessMemory& proc, const Il2CppResolver& il2cpp,
@@ -487,6 +558,7 @@ void ReadOverlayState(const ProcessMemory& proc, const Il2CppResolver& il2cpp,
     OverlayReader& r = Instance();
     out.playerMenuOpen = r.ReadPlayerMenuOpen(proc, il2cpp, world);
     out.cinematicPlaying = r.ReadCinematicPlaying(proc, il2cpp, world);
+    out.loadingScreen = r.ReadLoadingScreenActive(proc, il2cpp, world);
     const ULONGLONG nowMs = GetTickCount64();
     if (r.lastMapMarkerScanMs == 0 || nowMs - r.lastMapMarkerScanMs >= 900) {
         r.lastMapMarkerScanMs = nowMs;
