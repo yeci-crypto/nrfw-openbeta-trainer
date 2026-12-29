@@ -23,7 +23,15 @@
 
 namespace nrfw::slim {
 
-// Marker palette: cool cyan/green/blue against the warm yellow-black-grey map.
+// Canonical encoding: shape = category, fill = state, color = semantic domain.
+//   Shortcut  : diamond, cyan-green domain (solid=closed, hollow=open, hollow+core=reusable, silver+slash=locked)
+//   Chest     : square, azure blue (solid=unlooted, hollow=looted)
+//   Vendor    : square, warm gold
+//   Finley    : five-point star, bright yellow (solid=active, hollow+red dot=trapped)
+//   Quest NPC : circle, pale magenta (task domain)
+//   Quest     : triangle, magenta (task domain)
+//   Area      : hatched circle, magenta (task domain)
+//   Player    : arrow, orange-red
 constexpr COLORREF kSlimMarkerClosed = RGB(0x2E, 0xD8, 0xFF); // bright cyan - closed shortcut
 constexpr COLORREF kSlimMarkerOpen   = RGB(0x52, 0xF2, 0x9B); // bright mint - open shortcut
 constexpr COLORREF kSlimMarkerReuse  = RGB(0x78, 0xD4, 0xFF); // sky blue - reusable open shortcut
@@ -32,13 +40,31 @@ constexpr COLORREF kSlimMarkerRim    = RGB(0x0A, 0x0C, 0x10); // dark rim for se
 constexpr COLORREF kSlimMarkerCore   = RGB(0xFF, 0xFF, 0xFF); // white core for closed diamond
 constexpr COLORREF kSlimPlayerArrow  = RGB(0xFF, 0x5A, 0x1F); // accent orange-red player arrow
 constexpr COLORREF kSlimVendorMarker = RGB(0xFF, 0xB4, 0x2E); // warm gold square - vendor
-constexpr COLORREF kSlimNpcMarker    = RGB(0xFF, 0xE8, 0x6B); // bright yellow circle - quest/activity NPC
-constexpr COLORREF kSlimQuestMarker  = RGB(0xFF, 0x6A, 0xD8); // magenta diamond - quest target
+constexpr COLORREF kSlimNpcMarker    = RGB(0xFF, 0x9B, 0xE8); // pale magenta circle - quest/activity NPC
+constexpr COLORREF kSlimQuestMarker  = RGB(0xFF, 0x6A, 0xD8); // magenta triangle - quest target
 constexpr COLORREF kSlimAreaMarker   = RGB(0xFF, 0x7A, 0xD6); // magenta hatch/outline - quest area
 constexpr COLORREF kSlimChestMarker  = RGB(0x3D, 0xB8, 0xFF); // azure blue square - portal chest
 constexpr COLORREF kSlimFinleyStar   = RGB(0xFF, 0xE2, 0x3D); // bright yellow star - Finley NPC (not configurable)
+constexpr COLORREF kSlimTrappedRed   = RGB(0xFF, 0x52, 0x52); // red dot - trapped Finley
 constexpr COLORREF kSlimMapBackdrop  = RGB(0x12, 0x11, 0x10);
 constexpr COLORREF kSlimRingColor    = RGB(0xE6, 0xEF, 0xF5);
+
+// Every marker glyph drawn on the radar, also reused verbatim by the config panel legend.
+enum class SlimMarkerGlyph : uint8_t {
+    ShortcutClosed,
+    ShortcutOpen,
+    ShortcutReusable,
+    ShortcutLocked,
+    ChestUnlooted,
+    ChestLooted,
+    Vendor,
+    FinleyActive,
+    FinleyTrapped,
+    QuestNpc,
+    QuestTarget,
+    QuestArea,
+    Player,
+};
 
 struct RadarDisc {
     int cx = 0;
@@ -49,6 +75,67 @@ struct RadarDisc {
 
 class SlimRadar {
 public:
+    // Single source of truth for marker glyphs: used both on the radar and in the
+    // config panel legend so the legend always matches what the radar actually draws.
+    // r is already DPI-scaled; yaw only applies to SlimMarkerGlyph::Player.
+    static void PaintGlyph(HDC dc, int cx, int cy, int r, SlimMarkerGlyph glyph,
+                           bool enabled = true, float yaw = 0.0f) {
+        auto C = [enabled](COLORREF col) { return enabled ? col : DimColor(col); };
+        const COLORREF core = enabled ? kSlimMarkerCore : RGB(0x9A, 0xA2, 0xAA);
+        const int sw = std::max(1, r / 5);
+
+        switch (glyph) {
+        case SlimMarkerGlyph::ShortcutClosed:
+            DrawShapeMarker(dc, cx, cy, r, BasicShape::Diamond, C(kSlimMarkerClosed), core);
+            break;
+        case SlimMarkerGlyph::ShortcutOpen:
+            DrawHollowDiamond(dc, cx, cy, r + 1, kSlimMarkerRim, sw + 1);
+            DrawHollowDiamond(dc, cx, cy, r, C(kSlimMarkerOpen), sw);
+            break;
+        case SlimMarkerGlyph::ShortcutReusable:
+            DrawHollowDiamond(dc, cx, cy, r + 1, kSlimMarkerRim, sw + 1);
+            DrawHollowDiamond(dc, cx, cy, r, C(kSlimMarkerReuse), sw);
+            DrawShapeRaw(dc, cx, cy, std::max(1, r - 4), BasicShape::Diamond, C(kSlimMarkerReuse));
+            break;
+        case SlimMarkerGlyph::ShortcutLocked:
+            DrawHollowDiamond(dc, cx, cy, r + 1, kSlimMarkerRim, sw + 1);
+            DrawHollowDiamond(dc, cx, cy, r, C(kSlimMarkerLocked), sw);
+            DrawSlash(dc, cx - r + 2, cy - r + 2, cx + r - 2, cy + r - 2,
+                      C(kSlimMarkerLocked), sw);
+            break;
+        case SlimMarkerGlyph::ChestUnlooted:
+            DrawShapeRaw(dc, cx, cy, r + 1, BasicShape::Square, kSlimMarkerRim);
+            DrawShapeRaw(dc, cx, cy, r, BasicShape::Square, C(kSlimChestMarker));
+            break;
+        case SlimMarkerGlyph::ChestLooted:
+            DrawHollowSquare(dc, cx, cy, r + 1, kSlimMarkerRim, sw + 1);
+            DrawHollowSquare(dc, cx, cy, r, C(kSlimChestMarker), sw);
+            break;
+        case SlimMarkerGlyph::Vendor:
+            DrawShapeMarker(dc, cx, cy, r, BasicShape::Square, C(kSlimVendorMarker), core);
+            break;
+        case SlimMarkerGlyph::FinleyActive:
+            DrawStar(dc, cx, cy, r, C(kSlimFinleyStar), false);
+            break;
+        case SlimMarkerGlyph::FinleyTrapped:
+            DrawStar(dc, cx, cy, r, C(kSlimFinleyStar), true);
+            trainer::theme::DrawCircle(dc, cx, cy, std::max(2, r / 4), C(kSlimTrappedRed));
+            break;
+        case SlimMarkerGlyph::QuestNpc:
+            DrawShapeMarker(dc, cx, cy, r, BasicShape::Circle, C(kSlimNpcMarker), core);
+            break;
+        case SlimMarkerGlyph::QuestTarget:
+            DrawShapeMarker(dc, cx, cy, r, BasicShape::Triangle, C(kSlimQuestMarker), core);
+            break;
+        case SlimMarkerGlyph::QuestArea:
+            DrawHatchCircle(dc, cx, cy, r, C(kSlimAreaMarker));
+            break;
+        case SlimMarkerGlyph::Player:
+            DrawPlayerArrow(dc, cx, cy, r, C(kSlimPlayerArrow), yaw);
+            break;
+        }
+    }
+
     ~SlimRadar() { Invalidate(); }
 
     void Invalidate() {
@@ -206,29 +293,17 @@ public:
                 if ((px - cx) * (px - cx) + (py - cy) * (py - cy) >= radius * radius) continue;
                 if (mk.kind == MapMarkerKind::Chest) {
                     if (!style.showChest) continue;
-                    const int r = S(6);
-                    if (mk.looted) {
-                        // Hollow azure square outline once the chest has been looted.
-                        HGDIOBJ oldBr = SelectObject(dc, GetStockObject(NULL_BRUSH));
-                        HPEN pen = CreatePen(PS_SOLID, std::max(1, S(1)), kSlimChestMarker);
-                        HGDIOBJ oldPen = SelectObject(dc, pen);
-                        Rectangle(dc, px - r, py - r, px + r + 1, py + r + 1);
-                        SelectObject(dc, oldPen);
-                        SelectObject(dc, oldBr);
-                        DeleteObject(pen);
-                    } else {
-                        DrawShapeRaw(dc, px, py, r + 1, RadarIconShape::Square, kSlimMarkerRim);
-                        DrawShapeRaw(dc, px, py, r, RadarIconShape::Square, kSlimChestMarker);
-                    }
+                    PaintGlyph(dc, px, py, S(6),
+                               mk.looted ? SlimMarkerGlyph::ChestLooted : SlimMarkerGlyph::ChestUnlooted);
                 } else if (mk.kind == MapMarkerKind::Vendor) {
                     if (!style.showVendor) continue;
-                    DrawShapeMarker(dc, px, py, S(5), style.vendorShape, kSlimVendorMarker);
+                    PaintGlyph(dc, px, py, S(5), SlimMarkerGlyph::Vendor);
                 } else if (mk.kind == MapMarkerKind::Npc) {
                     if (!style.showNpc) continue;
-                    DrawShapeMarker(dc, px, py, S(5), style.npcShape, kSlimNpcMarker);
+                    PaintGlyph(dc, px, py, S(5), SlimMarkerGlyph::QuestNpc);
                 } else {
                     if (!style.showQuest) continue;
-                    DrawShapeMarker(dc, px, py, S(6), style.questShape, kSlimQuestMarker);
+                    PaintGlyph(dc, px, py, S(6), SlimMarkerGlyph::QuestTarget);
                 }
             }
         }
@@ -247,12 +322,12 @@ public:
                 const int py = cy - std::lround(dz * scale);
                 if ((px - cx) * (px - cx) + (py - cy) * (py - cy) >= radius * radius) continue;
 
-                COLORREF col = kSlimMarkerClosed;
-                if (sc.isDisabled) col = kSlimMarkerLocked;
-                else if (sc.isOpen && sc.isReusable) col = kSlimMarkerReuse;
-                else if (sc.isOpen) col = kSlimMarkerOpen;
-
-                DrawMarker(dc, px, py, S(sc.isOpen ? 6 : 7), sc.isOpen, col);
+                // Shape stays a diamond for every shortcut state; fill and color carry the state.
+                const SlimMarkerGlyph glyph = sc.isDisabled ? SlimMarkerGlyph::ShortcutLocked
+                    : (sc.isOpen && sc.isReusable) ? SlimMarkerGlyph::ShortcutReusable
+                    : sc.isOpen ? SlimMarkerGlyph::ShortcutOpen
+                    : SlimMarkerGlyph::ShortcutClosed;
+                PaintGlyph(dc, px, py, S(7), glyph);
             }
         }
 
@@ -271,7 +346,10 @@ public:
                         const int px = cx + std::lround(dx * pxPerMeter);
                         const int py = cy - std::lround(dz * pxPerMeter);
                         if ((px - cx) * (px - cx) + (py - cy) * (py - cy) < radius * radius) {
-                            DrawStar(dc, px, py, S(10), kSlimFinleyStar);
+                            PaintGlyph(dc, px, py, S(10),
+                                       fn.state == FinleyState::Trapped
+                                           ? SlimMarkerGlyph::FinleyTrapped
+                                           : SlimMarkerGlyph::FinleyActive);
                         }
                     }
                 }
@@ -279,7 +357,7 @@ public:
         }
 
         // Player arrow in the center.
-        if (poseValid_) DrawPlayerArrow(dc, cx, cy, S(11), yaw_);
+        if (poseValid_) PaintGlyph(dc, cx, cy, S(11), SlimMarkerGlyph::Player, true, yaw_);
 
         // Crisp outer bezel (no fill), only while the panel background is shown.
         if (showBackdrop) {
@@ -386,17 +464,25 @@ private:
         return ok;
     }
 
-    // Filled icon shape used for vendor / NPC / quest markers (user-selectable).
-    static void DrawShapeRaw(HDC dc, int cx, int cy, int r, RadarIconShape shape, COLORREF col) {
+    enum class BasicShape : uint8_t { Diamond, Circle, Square, Triangle };
+
+    static COLORREF DimColor(COLORREF col) {
+        const int r = (GetRValue(col) * 35 + 0x5A * 65) / 100;
+        const int g = (GetGValue(col) * 35 + 0x62 * 65) / 100;
+        const int b = (GetBValue(col) * 35 + 0x6C * 65) / 100;
+        return RGB(r, g, b);
+    }
+
+    static void DrawShapeRaw(HDC dc, int cx, int cy, int r, BasicShape shape, COLORREF col) {
         using namespace trainer::theme;
         switch (shape) {
-        case RadarIconShape::Circle:
+        case BasicShape::Circle:
             DrawCircle(dc, cx, cy, r, col);
             break;
-        case RadarIconShape::Square:
+        case BasicShape::Square:
             FillSolidRect(dc, RECT{cx - r, cy - r, cx + r + 1, cy + r + 1}, col);
             break;
-        case RadarIconShape::Triangle: {
+        case BasicShape::Triangle: {
             const POINT tri[3] = {{cx, cy - r}, {cx + r, cy + r}, {cx - r, cy + r}};
             HBRUSH br = CreateSolidBrush(col);
             HPEN pen = CreatePen(PS_SOLID, 1, col);
@@ -408,56 +494,96 @@ private:
             DeleteObject(br);
             break;
         }
-        case RadarIconShape::Diamond:
+        case BasicShape::Diamond:
         default:
             DrawDiamond(dc, cx, cy, r + 1, col);
             break;
         }
     }
 
-    static void DrawShapeMarker(HDC dc, int cx, int cy, int r, RadarIconShape shape, COLORREF col) {
+    static void DrawShapeMarker(HDC dc, int cx, int cy, int r, BasicShape shape,
+                                COLORREF col, COLORREF core) {
         DrawShapeRaw(dc, cx, cy, r + 2, shape, kSlimMarkerRim);
         DrawShapeRaw(dc, cx, cy, r, shape, col);
-        if (r >= 4) DrawShapeRaw(dc, cx, cy, std::max(1, r - 3), shape, kSlimMarkerCore);
+        if (r >= 4) DrawShapeRaw(dc, cx, cy, std::max(1, r - 3), shape, core);
     }
 
-    static void DrawStar(HDC dc, int cx, int cy, int r, COLORREF col) {
+    static void DrawHollowPoly(HDC dc, const POINT* pts, int count, COLORREF col, int width) {
+        HGDIOBJ ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+        HPEN pen = CreatePen(PS_SOLID, std::max(1, width), col);
+        HGDIOBJ op = SelectObject(dc, pen);
+        Polygon(dc, pts, count);
+        SelectObject(dc, op);
+        SelectObject(dc, ob);
+        DeleteObject(pen);
+    }
+
+    static void DrawHollowDiamond(HDC dc, int cx, int cy, int r, COLORREF col, int width) {
+        const POINT pts[4] = {{cx, cy - r}, {cx + r, cy}, {cx, cy + r}, {cx - r, cy}};
+        DrawHollowPoly(dc, pts, 4, col, width);
+    }
+
+    static void DrawHollowSquare(HDC dc, int cx, int cy, int r, COLORREF col, int width) {
+        const POINT pts[4] = {{cx - r, cy - r}, {cx + r, cy - r}, {cx + r, cy + r}, {cx - r, cy + r}};
+        DrawHollowPoly(dc, pts, 4, col, width);
+    }
+
+    static void DrawSlash(HDC dc, int x0, int y0, int x1, int y1, COLORREF col, int width) {
+        HPEN pen = CreatePen(PS_SOLID, std::max(1, width), col);
+        HGDIOBJ op = SelectObject(dc, pen);
+        MoveToEx(dc, x0, y0, nullptr);
+        LineTo(dc, x1, y1);
+        SelectObject(dc, op);
+        DeleteObject(pen);
+    }
+
+    static void DrawStar(HDC dc, int cx, int cy, int r, COLORREF col, bool hollow) {
         constexpr double kPi = 3.14159265358979323846;
-        auto fillPoly = [&](int radius, COLORREF c) {
-            POINT pts[10];
+        auto starPts = [&](int radius, POINT (&pts)[10]) {
             for (int i = 0; i < 10; ++i) {
                 const double a = -kPi / 2.0 + i * kPi / 5.0;
                 const double rr = (i % 2 == 0) ? static_cast<double>(radius) : static_cast<double>(radius) * 0.45;
                 pts[i].x = cx + static_cast<LONG>(std::lround(std::cos(a) * rr));
                 pts[i].y = cy + static_cast<LONG>(std::lround(std::sin(a) * rr));
             }
-            HBRUSH br = CreateSolidBrush(c);
-            HPEN pen = CreatePen(PS_SOLID, 1, c);
-            HGDIOBJ ob = SelectObject(dc, br), op = SelectObject(dc, pen);
-            Polygon(dc, pts, 10);
+        };
+        if (hollow) {
+            POINT rim[10], main[10];
+            starPts(r + 3, rim);
+            starPts(r, main);
+            DrawHollowPoly(dc, rim, 10, kSlimMarkerRim, 2);
+            DrawHollowPoly(dc, main, 10, col, std::max(1, r / 5));
+        } else {
+            POINT rim[10], main[10];
+            starPts(r + 3, rim);
+            starPts(r, main);
+            HBRUSH br = CreateSolidBrush(col);
+            HBRUSH rimBrush = CreateSolidBrush(kSlimMarkerRim);
+            HPEN pen = CreatePen(PS_SOLID, 1, kSlimMarkerRim);
+            HGDIOBJ ob = SelectObject(dc, rimBrush), op = SelectObject(dc, pen);
+            Polygon(dc, rim, 10);
+            SelectObject(dc, br);
+            Polygon(dc, main, 10);
             SelectObject(dc, op);
             SelectObject(dc, ob);
             DeleteObject(pen);
             DeleteObject(br);
-        };
-        fillPoly(r + 3, kSlimMarkerRim);
-        fillPoly(r, col);
-    }
-
-    static void DrawMarker(HDC dc, int cx, int cy, int r, bool open, COLORREF col) {
-        using namespace trainer::theme;
-        if (!open) {
-            DrawDiamond(dc, cx, cy, r + 2, kSlimMarkerRim);
-            DrawDiamond(dc, cx, cy, r + 1, col);
-            DrawDiamond(dc, cx, cy, std::max(1, r - 2), kSlimMarkerCore);
-        } else {
-            DrawCircle(dc, cx, cy, r + 2, kSlimMarkerRim);
-            DrawCircle(dc, cx, cy, r, col);
-            DrawCircle(dc, cx, cy, std::max(1, r - 3), kSlimMarkerCore);
+            DeleteObject(rimBrush);
         }
     }
 
-    static void DrawPlayerArrow(HDC dc, int cx, int cy, int half, float yaw) {
+    static void DrawHatchCircle(HDC dc, int cx, int cy, int r, COLORREF col) {
+        HBRUSH br = CreateHatchBrush(HS_BDIAGONAL, col);
+        HPEN pen = CreatePen(PS_SOLID, 1, col);
+        HGDIOBJ ob = SelectObject(dc, br), op = SelectObject(dc, pen);
+        Ellipse(dc, cx - r, cy - r, cx + r + 1, cy + r + 1);
+        SelectObject(dc, op);
+        SelectObject(dc, ob);
+        DeleteObject(pen);
+        DeleteObject(br);
+    }
+
+    static void DrawPlayerArrow(HDC dc, int cx, int cy, int half, COLORREF col, float yaw) {
         const float c = std::cos(yaw), s = std::sin(yaw);
         auto pt = [&](float x, float y) -> POINT {
             return {cx + std::lround(half * (x * c - y * s)),
@@ -465,7 +591,7 @@ private:
         };
         const POINT arrow[4] = {pt(0, -1.15f), pt(0.78f, 0.72f), pt(0, 0.28f), pt(-0.78f, 0.72f)};
         const POINT rim[4]   = {pt(0, -1.35f), pt(0.96f, 0.88f), pt(0, 0.28f), pt(-0.96f, 0.88f)};
-        HBRUSH brush = CreateSolidBrush(kSlimPlayerArrow);
+        HBRUSH brush = CreateSolidBrush(col);
         HBRUSH rimBrush = CreateSolidBrush(kSlimMarkerRim);
         HPEN pen = CreatePen(PS_SOLID, 1, kSlimMarkerRim);
         HGDIOBJ ob = SelectObject(dc, rimBrush), op = SelectObject(dc, pen);

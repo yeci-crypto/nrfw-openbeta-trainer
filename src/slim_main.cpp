@@ -58,7 +58,7 @@ constexpr int COMBAT_H = 152;
 constexpr int WORLD_H = 134;        // no radar toggle row (minimap is always visual)
 constexpr int CONTENT_H = COMBAT_H + WORLD_H;
 constexpr int MAPCFG_ROW_H = 30;
-constexpr int MAPCFG_H = 8 + 6 * MAPCFG_ROW_H + 4; // minimap marker config panel
+constexpr int MAPCFG_H = 8 + 8 * MAPCFG_ROW_H + 4; // minimap marker legend / config panel
 constexpr int kNoPos = -100000;
 constexpr int kTimePresetCount = 5;
 constexpr int kWeatherChoiceCount = 5;
@@ -119,9 +119,6 @@ enum HitId : int {
     H_MM_QUEST,
     H_MM_AREA,
     H_MM_CHEST,
-    H_MM_VENDOR_ICON,
-    H_MM_NPC_ICON,
-    H_MM_QUEST_ICON,
     H_LOCK,
     H_PARRY,
     H_EXP,
@@ -164,9 +161,6 @@ struct SlimConfig {
     bool mmQuest = true;
     bool mmArea = true;
     bool mmChest = true;
-    int vendorIcon = 2;
-    int npcIcon = 1;
-    int questIcon = 0;
     // Optional HTTPS update-manifest URL (jsDelivr / Gitee raw / etc.). Empty
     // falls back to the GitHub Releases Atom feed.
     std::wstring updateManifestUrl;
@@ -301,9 +295,6 @@ void LoadConfig() {
     g.cfg.mmQuest = ReadInt(text, L"mmQuest", 1, 0, 1) != 0;
     g.cfg.mmArea = ReadInt(text, L"mmArea", 1, 0, 1) != 0;
     g.cfg.mmChest = ReadInt(text, L"mmChest", 1, 0, 1) != 0;
-    g.cfg.vendorIcon = ReadInt(text, L"vendorIcon", 2, 0, 3);
-    g.cfg.npcIcon = ReadInt(text, L"npcIcon", 1, 0, 3);
-    g.cfg.questIcon = ReadInt(text, L"questIcon", 0, 0, 3);
     g.cfg.updateManifestUrl = ReadString(text, L"updateManifestUrl");
 }
 
@@ -344,12 +335,11 @@ void SaveConfig() {
         "  \"weatherPreset\": %d,\n  \"timePreset\": %d,\n  \"radar\": %d,\n"
         "  \"posX\": %d,\n  \"posY\": %d,\n"
         "  \"mmShortcuts\": %d,\n  \"mmVendor\": %d,\n  \"mmNpc\": %d,\n  \"mmQuest\": %d,\n  \"mmArea\": %d,\n  \"mmChest\": %d,\n"
-        "  \"vendorIcon\": %d,\n  \"npcIcon\": %d,\n  \"questIcon\": %d,\n  \"updateManifestUrl\": \"",
+        "  \"updateManifestUrl\": \"",
         g.cfg.lockHp ? 1 : 0, g.cfg.parry, g.cfg.exp, g.cfg.insight, g.cfg.gather,
         g.cfg.weatherPreset, g.cfg.timePreset, g.cfg.radar ? 1 : 0, g.cfg.posX, g.cfg.posY,
         g.cfg.mmShortcuts ? 1 : 0, g.cfg.mmVendor ? 1 : 0, g.cfg.mmNpc ? 1 : 0,
-        g.cfg.mmQuest ? 1 : 0, g.cfg.mmArea ? 1 : 0, g.cfg.mmChest ? 1 : 0,
-        g.cfg.vendorIcon, g.cfg.npcIcon, g.cfg.questIcon);
+        g.cfg.mmQuest ? 1 : 0, g.cfg.mmArea ? 1 : 0, g.cfg.mmChest ? 1 : 0);
     if (n <= 0) return;
     std::string body(head, static_cast<size_t>(n));
     body += JsonEscapeUtf8(g.cfg.updateManifestUrl);
@@ -797,55 +787,6 @@ void DrawGearIcon(HDC dc, int cx, int cy, COLORREF col) {
     DeleteObject(pen);
 }
 
-void DrawPickerGlyph(HDC dc, int cx, int cy, int r, RadarIconShape shape, COLORREF col) {
-    switch (shape) {
-    case RadarIconShape::Circle:
-        DrawCircle(dc, cx, cy, r, col);
-        break;
-    case RadarIconShape::Square:
-        FillSolidRect(dc, RECT{cx - r, cy - r, cx + r + 1, cy + r + 1}, col);
-        break;
-    case RadarIconShape::Triangle: {
-        const POINT tri[3] = {{cx, cy - r}, {cx + r, cy + r - 1}, {cx - r, cy + r - 1}};
-        HBRUSH br = CreateSolidBrush(col);
-        HPEN pen = CreatePen(PS_SOLID, 1, col);
-        HGDIOBJ ob = SelectObject(dc, br), op = SelectObject(dc, pen);
-        Polygon(dc, tri, 3);
-        SelectObject(dc, op);
-        SelectObject(dc, ob);
-        DeleteObject(pen);
-        DeleteObject(br);
-        break;
-    }
-    case RadarIconShape::Diamond:
-    default:
-        DrawDiamond(dc, cx + 1, cy, r + 1, col);
-        break;
-    }
-}
-
-void DrawShapePicker(HDC dc, const RECT& box, int selected, int hoverIdx, bool enabled, int hitId) {
-    FillSolidRect(dc, box, kCtlWell);
-    const int pad = S(2), gap = S(2), n = 4;
-    const int innerW = (box.right - box.left) - pad * 2;
-    const int cw = (innerW - gap * (n - 1)) / n;
-    const int ch = (box.bottom - box.top) - pad * 2;
-    for (int i = 0; i < n; ++i) {
-        RECT cell{box.left + pad + i * (cw + gap), box.top + pad, 0, 0};
-        cell.right = cell.left + cw;
-        cell.bottom = cell.top + ch;
-        const bool sel = (i == selected);
-        const bool hov = enabled && !sel && hoverIdx == i;
-        if (sel) FillSolidRect(dc, cell, enabled ? kAccent : kAccentDim);
-        else if (hov) FillSolidRect(dc, cell, kCtlHover);
-        const COLORREF gc = !enabled ? (sel ? kCtlTextDim : kCtlTextOff)
-                                     : ((sel || hov) ? kCtlTextOn : kCtlLabel);
-        const int gcx = (cell.left + cell.right) / 2, gcy = (cell.top + cell.bottom) / 2;
-        DrawPickerGlyph(dc, gcx, gcy, S(4), static_cast<RadarIconShape>(i), gc);
-        AddHit(hitId, cell, i, enabled);
-    }
-}
-
 RadarMarkerStyle CurrentMarkerStyle() {
     RadarMarkerStyle st{};
     st.showShortcuts = g.cfg.mmShortcuts;
@@ -854,47 +795,54 @@ RadarMarkerStyle CurrentMarkerStyle() {
     st.showQuest = g.cfg.mmQuest;
     st.showArea = g.cfg.mmArea;
     st.showChest = g.cfg.mmChest;
-    st.vendorShape = static_cast<RadarIconShape>(std::clamp(g.cfg.vendorIcon, 0, 3));
-    st.npcShape = static_cast<RadarIconShape>(std::clamp(g.cfg.npcIcon, 0, 3));
-    st.questShape = static_cast<RadarIconShape>(std::clamp(g.cfg.questIcon, 0, 3));
     return st;
 }
 
-// Minimap marker config: which marker classes show, and which icon shape each uses.
-// Same flat switch / segmented-control style as the main settings panel.
+// Minimap marker legend and visibility config. All eight marker classes are listed
+// with the exact glyphs drawn by SlimRadar::PaintGlyph; shapes and colors are fixed.
 void DrawMapCfgPanel(HDC dc, const RECT& c) {
     if (CursorInRect(c)) FillSolidRect(dc, c, kRadarWell);
     const int left = c.left, right = c.right;
     int y = c.top + S(6);
+    const int labelRight = left + S(76);
+    const int glyphStart = left + S(82);
+    const int glyphStep = S(18);
+    const int glyphR = S(5);
+    const int switchLeft = right - S(36);
 
-    auto switchRow = [&](const wchar_t* label, bool on, int hitId) {
-        const RECT row{left, y, right, y + S(MAPCFG_ROW_H)};
-        DrawText1(dc, label, RECT{left + S(4), row.top, right - S(48), row.bottom},
+    using G = slim::SlimMarkerGlyph;
+    auto row = [&](const wchar_t* label, bool on, int hitId,
+                   std::initializer_list<G> glyphs) {
+        const RECT rc{left, y, right, y + S(MAPCFG_ROW_H)};
+        const int cy = (rc.top + rc.bottom) / 2;
+        DrawText1(dc, label, RECT{left + S(4), rc.top, labelRight, rc.bottom},
                   g.fBody, on ? kCtlLabel : kCtlTextOff, DT_LEFT);
-        const RECT swrc{right - S(36), row.top + S(4), right, row.top + S(24)};
-        DrawSwitch(dc, swrc, on, true);
-        AddHit(hitId, RECT{left, row.top, right, row.bottom}, 0, true);
+        int gx = glyphStart;
+        for (G gl : glyphs) {
+            slim::SlimRadar::PaintGlyph(dc, gx, cy, glyphR, gl, on);
+            gx += glyphStep;
+        }
+        if (hitId >= 0) {
+            const RECT swrc{switchLeft, rc.top + S(4), right, rc.top + S(24)};
+            DrawSwitch(dc, swrc, on, true);
+            AddHit(hitId, rc, 0, true);
+        } else {
+            DrawText1(dc, L"常显", RECT{switchLeft - S(8), rc.top, right, rc.bottom},
+                      g.fSmall, kCtlTextDim, DT_RIGHT);
+        }
         y += S(MAPCFG_ROW_H);
     };
-    auto shapeRow = [&](const wchar_t* label, bool on, int sel, int hitToggle, int hitShape) {
-        const RECT row{left, y, right, y + S(MAPCFG_ROW_H)};
-        DrawText1(dc, label, RECT{left + S(4), row.top, left + S(64), row.bottom},
-                  g.fBody, on ? kCtlLabel : kCtlTextOff, DT_LEFT);
-        const RECT box{left + S(66), row.top + S(3), left + S(66) + S(96), row.top + S(25)};
-        DrawShapePicker(dc, box, sel, g.hoverId == hitShape ? g.hoverArg : -1, on, hitShape);
-        const RECT swrc{right - S(36), row.top + S(4), right, row.top + S(24)};
-        DrawSwitch(dc, swrc, on, true);
-        AddHit(hitToggle, RECT{right - S(44), row.top, right, row.bottom}, 0, true);
-        AddHit(hitToggle, RECT{left, row.top, left + S(64), row.bottom}, 0, true);
-        y += S(MAPCFG_ROW_H);
-    };
 
-    switchRow(L"捷径", g.cfg.mmShortcuts, H_MM_SHORTCUTS);
-    shapeRow(L"商人", g.cfg.mmVendor, g.cfg.vendorIcon, H_MM_VENDOR, H_MM_VENDOR_ICON);
-    shapeRow(L"任务NPC", g.cfg.mmNpc, g.cfg.npcIcon, H_MM_NPC, H_MM_NPC_ICON);
-    shapeRow(L"任务目标", g.cfg.mmQuest, g.cfg.questIcon, H_MM_QUEST, H_MM_QUEST_ICON);
-    switchRow(L"任务区域", g.cfg.mmArea, H_MM_AREA);
-    switchRow(L"传送门宝箱", g.cfg.mmChest, H_MM_CHEST);
+    row(L"捷径", g.cfg.mmShortcuts, H_MM_SHORTCUTS,
+        {G::ShortcutClosed, G::ShortcutOpen, G::ShortcutReusable, G::ShortcutLocked});
+    row(L"传送门宝箱", g.cfg.mmChest, H_MM_CHEST,
+        {G::ChestUnlooted, G::ChestLooted});
+    row(L"商人", g.cfg.mmVendor, H_MM_VENDOR, {G::Vendor});
+    row(L"芬利", true, -1, {G::FinleyActive, G::FinleyTrapped});
+    row(L"任务NPC", g.cfg.mmNpc, H_MM_NPC, {G::QuestNpc});
+    row(L"任务目标", g.cfg.mmQuest, H_MM_QUEST, {G::QuestTarget});
+    row(L"任务区域", g.cfg.mmArea, H_MM_AREA, {G::QuestArea});
+    row(L"玩家", true, -1, {G::Player});
 }
 
 void DrawSettings(HDC dc, const RECT& c) {
@@ -1365,15 +1313,6 @@ void Activate(int id, int arg) {
         SaveConfig();
     } else if (id == H_MM_CHEST) {
         g.cfg.mmChest = !g.cfg.mmChest;
-        SaveConfig();
-    } else if (id == H_MM_VENDOR_ICON) {
-        g.cfg.vendorIcon = std::clamp(arg, 0, 3);
-        SaveConfig();
-    } else if (id == H_MM_NPC_ICON) {
-        g.cfg.npcIcon = std::clamp(arg, 0, 3);
-        SaveConfig();
-    } else if (id == H_MM_QUEST_ICON) {
-        g.cfg.questIcon = std::clamp(arg, 0, 3);
         SaveConfig();
     } else if (id == H_PIN) {
         g.topmost = !g.topmost;
