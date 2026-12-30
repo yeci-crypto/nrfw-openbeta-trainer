@@ -218,7 +218,8 @@ const NRFW_CORE_GUID_MAP = {};
     b.id='nrfw-sync-'+NRFW_SYNC_GUID;
     b.setAttribute('data-guid',NRFW_SYNC_GUID);
     b.title='从游戏读取当前角色装备并覆盖「'+NRFW_SYNC_PRESET_NAME+'」';
-    b.style.cssText='position:fixed;right:18px;bottom:18px;z-index:99999;padding:10px 16px;border-radius:8px;border:1px solid #c9a85c;background:#16140f;color:#f0e2c0;font:600 14px/1.2 system-ui,"Microsoft YaHei",sans-serif;cursor:pointer;box-shadow:0 4px 16px rgba(0,0,0,.45);';
+    /* Square, flat, gold-outlined style matching the simulator header / preset tag. */
+    b.style.cssText='display:inline-block;vertical-align:middle;margin:0 0 0 12px;padding:5px 14px;border-radius:0;border:1px solid #c9a85c;background:rgba(20,17,11,.85);color:#e8d9b5;font:600 13px/1.4 "Microsoft YaHei",system-ui,sans-serif;letter-spacing:.04em;cursor:pointer;';
     b.innerHTML='<span>从游戏同步</span>';
     b.addEventListener('click',function(){
       if(b.dataset.busy==='1') return;
@@ -231,7 +232,14 @@ const NRFW_CORE_GUID_MAP = {};
       window.chrome.webview.postMessage(JSON.stringify({type:'nrfw-sync-request'}));
       setTimeout(function(){ if(b.dataset.busy==='1'){ b.dataset.busy='0'; b.disabled=false; if(sp) sp.textContent='从游戏同步'; } }, 8000);
     });
-    (document.body||document.documentElement).appendChild(b);
+    const h1=document.querySelector('h1[data-t="title"]');
+    if(h1 && h1.parentNode){
+      h1.style.display='inline-block';
+      h1.insertAdjacentElement('afterend', b);
+    } else {
+      b.style.position='fixed'; b.style.right='18px'; b.style.bottom='18px'; b.style.zIndex='99999';
+      (document.body||document.documentElement).appendChild(b);
+    }
   }
   if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',ensureButton); else ensureButton();
 })();
