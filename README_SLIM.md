@@ -170,6 +170,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\test-session.ps1
 
 地图与菜单检测均为只读。程序通过 `ReadProcessMemory` 动态解析 IL2CPP 类型，按类名与字段名定位，偏移可随版本校正，读取玩家位置、朝向、捷径状态、游戏自带的地图标记聚合器与 Quantum 实体中的传送门宝箱；不注入 DLL，不改写游戏文件。
 
+商人／任务 NPC／任务目标优先使用游戏自己的地图标记数据；如果本次启动后还没打开过大地图（该数据尚未生成），会改用内置的静态 NPC 目录：按 `MapMarkerData.TargetInstanceId`（即 Quantum `NpcAttachmentComponent` 的 64 位 GUID）匹配常驻 NPC 实体，并用实时坐标在圆形小地图上绘制。打开过一次大地图后自动切回游戏原始数据（含跨区域标记与任务区域圈）。目录见 `src/slim_npc_catalog.cpp`，与上游完全隔离。
+
 界面隐身通过沿玩家视图链读取 `PlayerMenu` 状态机的当前状态实现，据此判断任意游戏内菜单是否打开。
 
 地图投影复用游戏地形底图与官方投影，以玩家为中心、120 米为半径实时绘制圆盘。
