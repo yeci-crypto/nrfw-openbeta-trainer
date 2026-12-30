@@ -20,7 +20,8 @@ namespace {
 
 constexpr wchar_t kSimWindowClass[] = L"NrfwSlimSimulator";
 constexpr wchar_t kSimWindowTitle[] = L"配装模拟器";
-constexpr int kSimWindowWidth = 800; // fixed width in pixels; height = full screen
+constexpr int kSimWindowWidth = 1280; // preferred width in pixels; height = full work area
+constexpr int kSimWindowGap = 8;      // gap kept from the minimap window's edge
 constexpr int kResSimulatorHtml = 202;
 constexpr int kResWebView2Loader = 203;
 constexpr wchar_t kSimVirtualHost[] = L"sim.local";
@@ -330,18 +331,52 @@ bool OpenSimulatorWindow(HINSTANCE instance, HWND owner) {
         return false;
     }
 
-    const int screenW = GetSystemMetrics(SM_CXSCREEN);
-    const int screenH = GetSystemMetrics(SM_CYSCREEN);
+    // Place the simulator beside the minimap (never covering it): full work-area
+    // height, 1280 px wide, on whichever side of the minimap has room.
+    RECT mapRect{};
+    bool haveMapRect = false;
+    if (owner && IsWindow(owner) && GetWindowRect(owner, &mapRect)) haveMapRect = true;
+    const HMONITOR mon = MonitorFromWindow(owner && IsWindow(owner) ? owner : nullptr,
+                                           MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    RECT work{};
+    if (GetMonitorInfoW(mon, &mi)) {
+        work = mi.rcWork;
+    } else {
+        work = RECT{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+    }
+    if (!haveMapRect) {
+        // Fallback: right edge of the work area, not covering anything known.
+        mapRect = RECT{work.right, work.top, work.right, work.bottom};
+    }
+
     int w = kSimWindowWidth;
-    if (w > screenW) w = screenW;
-    int h = screenH;
+    const int workW = static_cast<int>(work.right - work.left);
+    if (w > workW) w = workW;
+    int h = static_cast<int>(work.bottom - work.top);
     if (h < 320) h = 320;
-    int x = screenW - w;
-    if (x < 0) x = 0;
+
+    const int gap = kSimWindowGap;
+    const int roomLeft = static_cast<int>(mapRect.left - work.left) - gap;
+    const int roomRight = static_cast<int>(work.right - mapRect.right) - gap;
+    int x = 0;
+    if (roomLeft >= w) {
+        x = static_cast<int>(mapRect.left) - gap - w;
+    } else if (roomRight >= w) {
+        x = static_cast<int>(mapRect.right) + gap;
+    } else if (roomLeft >= roomRight) {
+        // Not enough room on either side: keep the window on the wider side,
+        // flush to the work edge (may only happen on very narrow displays).
+        x = static_cast<int>(work.left);
+    } else {
+        x = static_cast<int>(work.right) - w;
+    }
+    const int y = static_cast<int>(work.top);
 
     g_simHwnd = CreateWindowExW(WS_EX_APPWINDOW, kSimWindowClass, kSimWindowTitle,
                                 WS_POPUP | WS_CAPTION | WS_SYSMENU,
-                                x, 0, w, h, owner, nullptr, instance, nullptr);
+                                x, y, w, h, owner, nullptr, instance, nullptr);
     if (!g_simHwnd) {
         diag::Log(L"SIM", L"CreateWindow failed err=%lu", GetLastError());
         MessageBoxW(owner, L"无法创建配装模拟器窗口。", kSimWindowTitle, MB_ICONERROR | MB_OK);
@@ -349,7 +384,9 @@ bool OpenSimulatorWindow(HINSTANCE instance, HWND owner) {
     }
     ShowWindow(g_simHwnd, SW_SHOW);
     UpdateWindow(g_simHwnd);
-    diag::Log(L"SIM", L"open window %dx%d at (%d,0) hwnd=%p", w, h, x, g_simHwnd);
+    diag::Log(L"SIM", L"open window %dx%d at (%d,%d) map=(%ld,%ld,%ld,%ld) work=(%ld,%ld,%ld,%ld) hwnd=%p",
+              w, h, x, y, mapRect.left, mapRect.top, mapRect.right, mapRect.bottom,
+              work.left, work.top, work.right, work.bottom, g_simHwnd);
 
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     const std::wstring userData = data + L"\\WebView2";
