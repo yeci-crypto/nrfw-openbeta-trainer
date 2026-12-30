@@ -6,12 +6,13 @@
 // and a compact nearby-shortcut radar. Every other capability is compiled out.
 //
 // Minimal frameless overlay centred on a circular terrain minimap with no
-// rectangular backdrop. Five round rim buttons at 4/5/6/7/8 o'clock pin the
-// window, open the minimap-marker config panel, the shortcut list, the main
-// settings panel (all downward), or close the app.
+// rectangular backdrop. Four round rim buttons at 5/6/7/8 o'clock open the
+// minimap-marker config panel, the shortcut list, the main settings panel
+// (all downward), or close the app.
 // Switches use an orange-red accent track with a square knob; option groups use
 // flat neutral segmented cells with an accent selected cell. The window starts
-// pinned on top; the corner pin icon shows 丅 while pinned, 丄 when unpinned.
+// NOT topmost; it raises itself to topmost only after the game world is entered
+// and drops back to normal when leaving the world.
 // ============================================================================
 #ifndef NRFW_SLIM_BUILD
 #error "slim_main.cpp is only built with -DNRFW_SLIM_BUILD"
@@ -108,7 +109,6 @@ enum HitId : int {
     H_MSG_SIM,       // message strip: open simulator URL
     H_MSG_ABNORMAL,  // message strip: open pending crash package and reset it
     H_MSG_UPDATE,    // message strip: open releases page for manual update
-    H_PIN,       // 4 o'clock: pin / unpin
     H_MAPCFG,    // 5 o'clock: minimap marker config panel
     H_LIST,      // 6 o'clock: shortcut message list panel
     H_SETTINGS,  // 7 o'clock: settings panel
@@ -178,7 +178,7 @@ struct App {
     nrfw::slim::RadarDisc radarDisc;
     SlimConfig cfg;
     LiveSnapshot snap;
-    bool topmost = true;
+    bool topmost = false; // non-topmost until the game world is entered (auto-managed)
     bool showList = false;
     bool showSettings = false;
     bool showMapCfg = false;
@@ -475,7 +475,6 @@ void SendSlimMerits(const LiveSnapshot& s) {
 struct Layout {
     RECT map{};
     RECT msg{};
-    RECT pinBtn{};
     RECT cfgBtn{};
     RECT listBtn{};
     RECT settingsBtn{};
@@ -506,9 +505,8 @@ Layout ComputeLayout() {
     L.map = Sc(0, 0, WIN_W, MAP_AREA_H);
     L.msg = Sc(0, MAP_AREA_H, WIN_W, TOP_H);
 
-    // Five circular buttons ride the minimap circle: pin(4), minimap config(5),
+    // Four circular buttons ride the minimap circle: minimap config(5),
     // list(6), settings(7), close(8).
-    L.pinBtn = RimButtonRect(4);
     L.cfgBtn = RimButtonRect(5);
     L.listBtn = RimButtonRect(6);
     L.settingsBtn = RimButtonRect(7);
@@ -606,26 +604,6 @@ void DrawSegmented(HDC dc, const RECT& box, const std::vector<std::wstring>& lab
         if (!enabled) tc = sel ? kCtlTextDim : kCtlTextOff;
         else if (sel || hov) tc = kCtlTextOn;
         DrawText1(dc, labels[i], cell, g.fSmall, tc, DT_CENTER);
-    }
-}
-
-void DrawBar(HDC dc, int cx, int cy, int len, int thick, COLORREF col) {
-    FillSolidRect(dc, RECT{cx - len / 2, cy - thick / 2, cx - len / 2 + len, cy - thick / 2 + thick}, col);
-}
-
-// Pin icon reflects current state: 丅 (top bar + downward stem) when pinned/topmost,
-// 丄 (bottom bar + upward stem) when not topmost.
-void DrawPinIcon(HDC dc, int cx, int cy, bool pinned, COLORREF col) {
-    const int len = S(9), thick = std::max(1, S(1));
-    const int stemHalf = std::max(1, S(1));
-    if (pinned) {
-        const int barY = cy - S(3);
-        DrawBar(dc, cx, barY, len, thick, col);
-        FillSolidRect(dc, RECT{cx - stemHalf, barY, cx + stemHalf, cy + S(4)}, col);
-    } else {
-        const int barY = cy + S(3);
-        DrawBar(dc, cx, barY, len, thick, col);
-        FillSolidRect(dc, RECT{cx - stemHalf, cy - S(4), cx + stemHalf, barY}, col);
     }
 }
 
@@ -973,14 +951,6 @@ void DrawMinimapUi(HDC dc, const Layout& L) {
     const COLORREF iconCol = RGB(0xEC, 0xE8, 0xE8);
     const COLORREF iconHover = RGB(0xFF, 0xFF, 0xFF);
 
-    // 4 o'clock: pin / unpin.
-    {
-        const bool hov = IsHover(H_PIN, 0);
-        DrawCircleButtonFace(dc, L.pinBtn, hov, g.topmost);
-        const int cx = (L.pinBtn.left + L.pinBtn.right) / 2, cy = (L.pinBtn.top + L.pinBtn.bottom) / 2;
-        DrawPinIcon(dc, cx, cy, g.topmost, hov ? iconHover : iconCol);
-        AddHit(H_PIN, L.pinBtn, 0, true);
-    }
     // 5 o'clock: minimap marker config panel.
     {
         const bool hov = IsHover(H_MAPCFG, 0);
@@ -1311,10 +1281,6 @@ void Activate(int id, int arg) {
     } else if (id == H_MM_CHEST) {
         g.cfg.mmChest = !g.cfg.mmChest;
         SaveConfig();
-    } else if (id == H_PIN) {
-        g.topmost = !g.topmost;
-        SetWindowPos(g.hwnd, g.topmost ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
-                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     } else if (id == H_CLOSE) {
         PostMessageW(g.hwnd, WM_CLOSE, 0, 0);
         return;
@@ -1491,6 +1457,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                 static_cast<unsigned long long>(g.snap.worldRevision),
                                 static_cast<int>(g.snap.accessMode));
                 if (g.showSettings) ResizeToContent();
+                // Auto topmost: only while inside the game world; drop back to a
+                // normal window when leaving so it never covers other apps.
+                const bool wantTopmost = g.snap.inWorld;
+                if (wantTopmost != g.topmost) {
+                    g.topmost = wantTopmost;
+                    const BOOL ok = SetWindowPos(hwnd, g.topmost ? HWND_TOPMOST : HWND_NOTOPMOST,
+                                                 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    slim::diag::Log(L"UI", L"topmost=%d (inWorld=%d) ok=%d", g.topmost ? 1 : 0,
+                                    inWorld, ok ? 1 : 0);
+                }
             }
             SyncMenuVisibility();
             if (!g.menuHidden && g.topmost) {
