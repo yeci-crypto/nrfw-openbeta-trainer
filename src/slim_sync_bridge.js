@@ -51,9 +51,16 @@ const NRFW_CORE_GUID_MAP = {};
     }
     return null;
   }
+  /* Weapon rune skills can come from the shared RUNES table or from any
+     class's Cerim skill list (the same pool the simulator's skill picker uses). */
   const RUNE_IDS = {};
   if(typeof RUNES!=='undefined' && Array.isArray(RUNES)){
     RUNES.forEach(function(r){ if(r&&r.id) RUNE_IDS[String(r.id)]=true; });
+  }
+  if(typeof CLASSES!=='undefined' && Array.isArray(CLASSES)){
+    CLASSES.forEach(function(c){
+      (c.cerim||[]).forEach(function(x){ if(x&&x.id) RUNE_IDS[String(x.id)]=true; });
+    });
   }
   function toHexGuid(v){
     if(v==null) return '';
