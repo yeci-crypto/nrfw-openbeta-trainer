@@ -40,7 +40,7 @@
 
 7 点钟位置的按钮是设定。展开生存、倍率与世界控制面板。
 
-8 点钟位置的按钮是宝石图标，打开内置的配装模拟器窗口。模拟器为离线单文件网页，内嵌在程序里（构建时自动拉取最新的模拟器发布），弹出窗口高度占满工作区、宽度 1440 像素（屏幕更窄时自适应），自动停靠在小地图左侧或右侧有空间的一边并留出间距，不遮盖小地图；再次点击或标题栏关闭即可。消息带轮播的模拟器提示条点击也会打开同一窗口。
+8 点钟位置的按钮是宝石图标，打开内置的配装模拟器窗口。模拟器为离线单文件网页，内嵌在程序里（构建时自动拉取最新的模拟器发布），弹出窗口高度占满工作区、宽度最大 1600 像素（屏幕更窄时自适应），自动停靠在小地图左侧或右侧有空间的一边并留出间距，不遮盖小地图；再次点击或标题栏关闭即可。消息带轮播的模拟器提示条点击也会打开同一窗口。
 
 小地图下方有一条专用消息带，用来显示瞬时反馈与更新提示，不遮挡圆盘和按钮。展开的面板位于消息带下方，窗口高度会随内容自动调整。
 
@@ -178,7 +178,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\test-session.ps1
 
 地图投影复用游戏地形底图与官方投影，以玩家为中心、120 米为半径实时绘制圆盘。
 
-内置配装模拟器：程序用 WebView2（Microsoft Edge 的 Chromium 内核）承载一个独立的顶层窗口（宽度 1440 px 优先、屏幕更窄时自适应，高度占满工作区，自动停靠在小地图左侧或右侧有空间的一边且不遮盖小地图）。模拟器单文件 HTML 与 `WebView2Loader.dll` 作为 RCDATA 资源内嵌在 EXE 中，运行时解出到 `%LOCALAPPDATA%\NRFWOpenBetaTrainer\simulator\`，通过 `sim.local` 虚拟主机离线加载；WebView2 运行时与系统 Edge 共享（Windows 11 预装，缺失时会给出提示）。模拟器页面在每次 slim 构建时由 `scripts/fetch_simulator.mjs` 从模拟器最新发布（GitHub Pages）拉取并嵌入，带 ETag 缓存，断网时沿用上次下载的文件。
+内置配装模拟器：程序用 WebView2（Microsoft Edge 的 Chromium 内核）承载一个独立的顶层窗口（宽度最大 1600 px、屏幕更窄时自适应，高度占满工作区，自动停靠在小地图左侧或右侧有空间的一边且不遮盖小地图）。模拟器单文件 HTML 与 `WebView2Loader.dll` 作为 RCDATA 资源内嵌在 EXE 中，运行时解出到 `%LOCALAPPDATA%\NRFWOpenBetaTrainer\simulator\`，通过 `sim.local` 虚拟主机离线加载；WebView2 运行时与系统 Edge 共享（Windows 11 预装，缺失时会给出提示）。模拟器页面在每次 slim 构建时由 `scripts/fetch_simulator.mjs` 从模拟器最新发布（GitHub Pages）拉取并嵌入，带 ETag 缓存，断网时沿用上次下载的文件。
 
 ---
 
