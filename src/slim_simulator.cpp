@@ -20,7 +20,7 @@ namespace {
 
 constexpr wchar_t kSimWindowClass[] = L"NrfwSlimSimulator";
 constexpr wchar_t kSimWindowTitle[] = L"配装模拟器";
-constexpr int kSimWindowWidth = 1280; // preferred width in pixels; height = full work area
+constexpr int kSimWindowWidth = 1440; // preferred width in pixels; height = full work area
 constexpr int kSimWindowGap = 8;      // gap kept from the minimap window's edge
 constexpr int kResSimulatorHtml = 202;
 constexpr int kResWebView2Loader = 203;
@@ -332,7 +332,7 @@ bool OpenSimulatorWindow(HINSTANCE instance, HWND owner) {
     }
 
     // Place the simulator beside the minimap (never covering it): full work-area
-    // height, 1280 px wide, on whichever side of the minimap has room.
+    // height, 1440 px wide, on whichever side of the minimap has room.
     RECT mapRect{};
     bool haveMapRect = false;
     if (owner && IsWindow(owner) && GetWindowRect(owner, &mapRect)) haveMapRect = true;
