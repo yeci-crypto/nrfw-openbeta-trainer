@@ -1653,9 +1653,30 @@ void NotifyShellIconRefresh() {
     }
 }
 
+HANDLE g_instanceMutex = nullptr;
+
+// Only one overlay instance at a time: multiple copies fight over the shared
+// WebView2 profile / loader file and look like random crashes.
+bool AcquireSingleInstance() {
+    g_instanceMutex = CreateMutexW(nullptr, TRUE, L"Local\\NrfwSlimTrainer_SingleInstance");
+    if (!g_instanceMutex) return true;
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        HWND existing = FindWindowW(L"NrfwSlimTrainer", nullptr);
+        if (existing && IsWindow(existing)) {
+            ShowWindow(existing, SW_SHOW);
+            SetWindowPos(existing, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+        CloseHandle(g_instanceMutex);
+        g_instanceMutex = nullptr;
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
+    if (!AcquireSingleInstance()) return 0;
     g.inst = hInst;
     slim::diag::Init(hInst);
     // Keep the upstream freeware/anti-resale attribution embedded in the binary

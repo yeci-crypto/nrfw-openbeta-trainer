@@ -149,6 +149,24 @@ bool WriteSimulatorHtml(HINSTANCE instance, const std::wstring& dest) {
             diag::Log(L"SIM", L"sync bridge injected (%zu bytes)", bridge.size());
         }
     }
+    // Skip rewriting when content is identical (avoids sharing races with a
+    // page already loaded by WebView2 or another still-running instance).
+    {
+        const HANDLE rf = CreateFileW(dest.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                                      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (rf != INVALID_HANDLE_VALUE) {
+            LARGE_INTEGER sz{};
+            bool same = false;
+            if (GetFileSizeEx(rf, &sz) && sz.QuadPart == static_cast<LONGLONG>(raw.size())) {
+                std::string existing(raw.size(), '\0');
+                DWORD got = 0;
+                same = ReadFile(rf, existing.data(), static_cast<DWORD>(existing.size()), &got, nullptr) &&
+                       got == existing.size() && existing == raw;
+            }
+            CloseHandle(rf);
+            if (same) return true;
+        }
+    }
     const HANDLE file = CreateFileW(dest.c_str(), GENERIC_WRITE, 0, nullptr,
                                     CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) return false;
@@ -416,11 +434,17 @@ bool EnsureWindowClass(HINSTANCE instance) {
 bool EnsureLoader(HINSTANCE instance, std::wstring& error) {
     if (g_createEnv) return true;
     const std::wstring path = DataDir() + L"\\WebView2Loader.dll";
-    if (!WriteResourceToFile(instance, kResWebView2Loader, path)) {
-        error = L"无法释放内置 WebView2 加载器。请以有写入权限的账户运行。";
-        return false;
-    }
+    // Reuse an already extracted loader first: overwriting a DLL that another
+    // running instance (or a scanner) has open fails with a sharing violation
+    // and used to surface as a misleading "no write permission" message.
     g_loader = LoadLibraryW(path.c_str());
+    if (!g_loader) {
+        if (!WriteResourceToFile(instance, kResWebView2Loader, path)) {
+            error = L"无法写入内置 WebView2 加载器（文件可能被其他正在运行的小地图实例占用，请关闭多余实例后重试）。";
+            return false;
+        }
+        g_loader = LoadLibraryW(path.c_str());
+    }
     if (!g_loader) {
         error = L"无法加载内置 WebView2 加载器 (WebView2Loader.dll)。";
         return false;
