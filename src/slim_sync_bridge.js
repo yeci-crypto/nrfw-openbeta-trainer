@@ -89,15 +89,25 @@ const NRFW_CORE_GUID_MAP = {};
         if(typeof AFFIX_BY_NAME!=='undefined' && AFFIX_BY_NAME[s]) ids.push(s);
       });
       if(ids.length) data.loadout.ench[key]={n:ids.slice(0,4),c:[null,null]};
-      // gems
+      // gems: socket count + fusion link count come from the live item
+      // (potentialGemSlots + extraGemSlots, fusionLinks); never assume 4 sockets.
       const sl=data.gems.slots[key];
       if(sl){
-        let idx=0;
-        (item.gems||[]).forEach(function(gm){
+        const gemCount=(item.gems||[]).length;
+        let sockets=(item.sockets|0);
+        if(!(sockets>0)) sockets=gemCount>0?gemCount:1;
+        if(sockets>4) sockets=4;
+        sl.cap=sockets;
+        sl.gems=new Array(sockets).fill(null);
+        (item.gems||[]).forEach(function(gm,i){
           const m=findGem(gm);
           if(!m){ rep.missed++; return; }
-          if(idx<sl.gems.length){ sl.gems[idx]={gem:m.gem,tier:m.tier,ex:0}; idx++; rep.mapped++; }
+          if(i<sockets){ sl.gems[i]={gem:m.gem,tier:m.tier,ex:0}; rep.mapped++; }
         });
+        if(key!=='offhand'&&r===0){
+          const pairs=Math.max(0,Math.min(item.fusion|0,Math.floor(sockets/2)));
+          data.gems.fuse[key]=pairs;
+        }
       }
       if(slotChar==='weapon'||slotChar==='offhand'){
         if(slotChar==='weapon'){

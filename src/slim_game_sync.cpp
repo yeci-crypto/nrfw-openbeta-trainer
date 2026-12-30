@@ -57,6 +57,18 @@ std::string ItemJson(const BagItemSnapshot& it) {
     o += ",\"cat\":" + std::to_string(ci ? static_cast<int>(ci->cat) : -1);
     o += ",\"rarity\":" + std::to_string(static_cast<int>(it.rarity));
     o += ",\"potential\":" + std::to_string(static_cast<int>(it.potentialGemSlots));
+    o += ",\"extra\":" + std::to_string(static_cast<int>(it.extraGemSlots));
+    o += ",\"fusion\":" + std::to_string(static_cast<int>(it.fusionLinks));
+    // Actual socket count: Unique gear = 1 base + extraGemSlots; otherwise potentialGemSlots.
+    int sockets = (ci && ci->isUnique) ? (1 + static_cast<int>(it.extraGemSlots))
+                                       : static_cast<int>(it.potentialGemSlots);
+    if (sockets <= 0) {
+        for (int i = 0; i < static_cast<int>(kMaxItemGems); ++i) {
+            if (it.gems[static_cast<size_t>(i)].gemGuid != 0) sockets = i + 1;
+        }
+    }
+    sockets = std::clamp(sockets, 0, static_cast<int>(kMaxItemGems));
+    o += ",\"sockets\":" + std::to_string(sockets);
 
     // Gems: socketed gem GUIDs resolved to catalog names (for name matching in the page).
     o += ",\"gems\":[";
