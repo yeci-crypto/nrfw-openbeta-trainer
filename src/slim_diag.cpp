@@ -27,7 +27,7 @@
 namespace nrfw::slim::diag {
 namespace {
 
-constexpr const wchar_t* kVersion = L"0.4.9-slim";
+constexpr const wchar_t* kVersion = L"0.5.0-slim";
 constexpr int kMaxSessionLogs = 10;
 constexpr int kRingSlots = 96;
 constexpr int kRingLineChars = 384;
