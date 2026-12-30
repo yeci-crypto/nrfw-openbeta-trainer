@@ -1,0 +1,384 @@
+// ============================================================================
+// Slim-only built-in loadout simulator window (WebView2 host).
+// See slim_simulator.hpp. Embeds:
+//   202 RCDATA slim_simulator.html (fetched at build time)
+//   203 RCDATA slim_third_party/WebView2Loader.dll
+// The WebView2 Runtime itself is shared with Microsoft Edge (Evergreen).
+// ============================================================================
+#include "slim_simulator.hpp"
+#include "slim_diag.hpp"
+
+#include <windows.h>
+#include <objbase.h>
+
+#include <string>
+
+#include "WebView2.h"
+
+namespace nrfw::slim {
+namespace {
+
+constexpr wchar_t kSimWindowClass[] = L"NrfwSlimSimulator";
+constexpr wchar_t kSimWindowTitle[] = L"配装模拟器";
+constexpr int kSimWindowWidth = 800; // fixed width in pixels; height = full screen
+constexpr int kResSimulatorHtml = 202;
+constexpr int kResWebView2Loader = 203;
+constexpr wchar_t kSimVirtualHost[] = L"sim.local";
+constexpr wchar_t kSimStartUrl[] = L"https://sim.local/index.html";
+
+using CreateEnvFn = HRESULT(STDMETHODCALLTYPE*)(
+    PCWSTR browserExecutableFolder, PCWSTR userDataFolder,
+    ICoreWebView2EnvironmentOptions* environmentOptions,
+    ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler* environmentCreatedHandler);
+
+HWND g_simHwnd = nullptr;
+ICoreWebView2Environment* g_env = nullptr;
+ICoreWebView2Controller* g_ctrl = nullptr;
+ICoreWebView2* g_wv = nullptr;
+HMODULE g_loader = nullptr;
+CreateEnvFn g_createEnv = nullptr;
+std::wstring g_htmlDir;
+std::wstring g_htmlPath;
+bool g_classRegistered = false;
+bool g_navLogged = false;
+
+std::wstring LocalAppDataDir() {
+    wchar_t buf[MAX_PATH] = {};
+    const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
+    if (n > 0 && n < MAX_PATH) return std::wstring(buf, n);
+    wchar_t tmp[MAX_PATH] = {};
+    if (GetTempPathW(MAX_PATH, tmp)) return std::wstring(tmp);
+    return L".";
+}
+
+std::wstring DataDir() {
+    return LocalAppDataDir() + L"\\NRFWOpenBetaTrainer";
+}
+
+void EnsureDirectory(const std::wstring& dir) {
+    if (dir.empty()) return;
+    std::wstring cur;
+    for (size_t i = 0; i < dir.size(); ++i) {
+        cur.push_back(dir[i]);
+        if (dir[i] == L'\\' && cur.size() > 3) CreateDirectoryW(cur.c_str(), nullptr);
+    }
+    CreateDirectoryW(dir.c_str(), nullptr);
+}
+
+bool WriteResourceToFile(HINSTANCE instance, int resId, const std::wstring& dest) {
+    const HRSRC res = FindResourceW(instance, MAKEINTRESOURCEW(resId), RT_RCDATA);
+    if (!res) return false;
+    const DWORD size = SizeofResource(instance, res);
+    const HGLOBAL handle = LoadResource(instance, res);
+    const void* data = handle ? LockResource(handle) : nullptr;
+    if (!data || size == 0) return false;
+    const HANDLE file = CreateFileW(dest.c_str(), GENERIC_WRITE, 0, nullptr,
+                                    CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    const BOOL ok = WriteFile(file, data, size, &written, nullptr);
+    CloseHandle(file);
+    return ok && written == size;
+}
+
+void ApplyBounds() {
+    if (!g_ctrl || !g_simHwnd) return;
+    RECT rc{};
+    GetClientRect(g_simHwnd, &rc);
+    g_ctrl->put_Bounds(rc);
+}
+
+void ReleaseWebView() {
+    if (g_wv) {
+        g_wv->Release();
+        g_wv = nullptr;
+    }
+    if (g_ctrl) {
+        g_ctrl->Close();
+        g_ctrl->Release();
+        g_ctrl = nullptr;
+    }
+    if (g_env) {
+        g_env->Release();
+        g_env = nullptr;
+    }
+    g_navLogged = false;
+}
+
+class NavHandler final : public ICoreWebView2NavigationCompletedEventHandler {
+    LONG ref_ = 1;
+
+public:
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (riid == IID_IUnknown || riid == IID_ICoreWebView2NavigationCompletedEventHandler) {
+            *ppv = this;
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return static_cast<ULONG>(InterlockedIncrement(&ref_)); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const LONG c = InterlockedDecrement(&ref_);
+        if (c == 0) delete this;
+        return static_cast<ULONG>(c);
+    }
+    HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2*, ICoreWebView2NavigationCompletedEventArgs* args) override {
+        BOOL ok = FALSE;
+        COREWEBVIEW2_WEB_ERROR_STATUS st = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
+        if (args) {
+            args->get_IsSuccess(&ok);
+            args->get_WebErrorStatus(&st);
+        }
+        if (ok) {
+            if (!g_navLogged) {
+                g_navLogged = true;
+                diag::Log(L"SIM", L"navigation ok");
+            }
+        } else {
+            diag::Log(L"SIM", L"navigation failed err=%d", static_cast<int>(st));
+        }
+        return S_OK;
+    }
+};
+
+class CtlHandler final : public ICoreWebView2CreateCoreWebView2ControllerCompletedHandler {
+    LONG ref_ = 1;
+
+public:
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (riid == IID_IUnknown || riid == IID_ICoreWebView2CreateCoreWebView2ControllerCompletedHandler) {
+            *ppv = this;
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return static_cast<ULONG>(InterlockedIncrement(&ref_)); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const LONG c = InterlockedDecrement(&ref_);
+        if (c == 0) delete this;
+        return static_cast<ULONG>(c);
+    }
+    HRESULT STDMETHODCALLTYPE Invoke(HRESULT hr, ICoreWebView2Controller* controller) override {
+        if (FAILED(hr) || !controller) {
+            diag::Log(L"SIM", L"controller failed hr=0x%08lX", static_cast<unsigned long>(hr));
+            return S_OK;
+        }
+        g_ctrl = controller;
+        g_ctrl->AddRef();
+        if (FAILED(g_ctrl->get_CoreWebView2(&g_wv)) || !g_wv) {
+            diag::Log(L"SIM", L"get_CoreWebView2 failed");
+            return S_OK;
+        }
+        g_wv->AddRef();
+
+        NavHandler* nh = new NavHandler();
+        EventRegistrationToken token{};
+        g_wv->add_NavigationCompleted(nh, &token);
+        nh->Release();
+
+        ApplyBounds();
+        g_ctrl->put_IsVisible(TRUE);
+
+        bool mapped = false;
+        ICoreWebView2_3* wv3 = nullptr;
+        if (SUCCEEDED(g_wv->QueryInterface(IID_ICoreWebView2_3, reinterpret_cast<void**>(&wv3))) && wv3) {
+            const HRESULT mh = wv3->SetVirtualHostNameToFolderMapping(
+                kSimVirtualHost, g_htmlDir.c_str(), COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW);
+            wv3->Release();
+            mapped = SUCCEEDED(mh);
+        }
+        if (mapped) {
+            diag::Log(L"SIM", L"navigate virtual host");
+            g_wv->Navigate(kSimStartUrl);
+        } else {
+            std::wstring url = L"file:///" + g_htmlPath;
+            for (size_t i = 8; i < url.size(); ++i) {
+                if (url[i] == L'\\') url[i] = L'/';
+            }
+            diag::Log(L"SIM", L"navigate file fallback");
+            g_wv->Navigate(url.c_str());
+        }
+        return S_OK;
+    }
+};
+
+class EnvHandler final : public ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler {
+    LONG ref_ = 1;
+
+public:
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (riid == IID_IUnknown || riid == IID_ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler) {
+            *ppv = this;
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return static_cast<ULONG>(InterlockedIncrement(&ref_)); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const LONG c = InterlockedDecrement(&ref_);
+        if (c == 0) delete this;
+        return static_cast<ULONG>(c);
+    }
+    HRESULT STDMETHODCALLTYPE Invoke(HRESULT hr, ICoreWebView2Environment* env) override {
+        if (FAILED(hr) || !env) {
+            diag::Log(L"SIM", L"environment failed hr=0x%08lX", static_cast<unsigned long>(hr));
+            return S_OK;
+        }
+        g_env = env;
+        g_env->AddRef();
+        CtlHandler* ch = new CtlHandler();
+        const HRESULT h = g_env->CreateCoreWebView2Controller(g_simHwnd, ch);
+        ch->Release();
+        if (FAILED(h)) {
+            diag::Log(L"SIM", L"CreateCoreWebView2Controller call failed hr=0x%08lX", static_cast<unsigned long>(h));
+        }
+        return S_OK;
+    }
+};
+
+LRESULT CALLBACK SimWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_SIZE:
+        ApplyBounds();
+        return 0;
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_CLOSE:
+        DestroyWindow(hwnd);
+        return 0;
+    case WM_DESTROY:
+        ReleaseWebView();
+        if (g_simHwnd == hwnd) g_simHwnd = nullptr;
+        return 0;
+    default:
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+}
+
+bool EnsureWindowClass(HINSTANCE instance) {
+    if (g_classRegistered) return true;
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = SimWndProc;
+    wc.hInstance = instance;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(101));
+    wc.hIconSm = LoadIconW(instance, MAKEINTRESOURCEW(101));
+    wc.lpszClassName = kSimWindowClass;
+    if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
+    g_classRegistered = true;
+    return true;
+}
+
+bool EnsureLoader(HINSTANCE instance, std::wstring& error) {
+    if (g_createEnv) return true;
+    const std::wstring path = DataDir() + L"\\WebView2Loader.dll";
+    if (!WriteResourceToFile(instance, kResWebView2Loader, path)) {
+        error = L"无法释放内置 WebView2 加载器。请以有写入权限的账户运行。";
+        return false;
+    }
+    g_loader = LoadLibraryW(path.c_str());
+    if (!g_loader) {
+        error = L"无法加载内置 WebView2 加载器 (WebView2Loader.dll)。";
+        return false;
+    }
+    g_createEnv = reinterpret_cast<CreateEnvFn>(
+        reinterpret_cast<void*>(GetProcAddress(g_loader, "CreateCoreWebView2EnvironmentWithOptions")));
+    if (!g_createEnv) {
+        error = L"WebView2 加载器缺少所需导出函数。";
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
+bool OpenSimulatorWindow(HINSTANCE instance, HWND owner) {
+    if (!instance) instance = GetModuleHandleW(nullptr);
+    if (g_simHwnd && IsWindow(g_simHwnd)) {
+        if (IsIconic(g_simHwnd)) ShowWindow(g_simHwnd, SW_RESTORE);
+        ShowWindow(g_simHwnd, SW_SHOW);
+        SetForegroundWindow(g_simHwnd);
+        return true;
+    }
+
+    const std::wstring data = DataDir();
+    EnsureDirectory(data);
+    g_htmlDir = data + L"\\simulator";
+    EnsureDirectory(g_htmlDir);
+    g_htmlPath = g_htmlDir + L"\\index.html";
+
+    std::wstring error;
+    if (!WriteResourceToFile(instance, kResSimulatorHtml, g_htmlPath)) {
+        error = L"内置配装模拟器页面缺失。";
+    } else {
+        EnsureLoader(instance, error);
+    }
+    if (!error.empty()) {
+        diag::Log(L"SIM", L"open failed: %ls", error.c_str());
+        MessageBoxW(owner, error.c_str(), kSimWindowTitle, MB_ICONERROR | MB_OK);
+        return false;
+    }
+    if (!EnsureWindowClass(instance)) {
+        MessageBoxW(owner, L"无法注册配装模拟器窗口。", kSimWindowTitle, MB_ICONERROR | MB_OK);
+        return false;
+    }
+
+    const int screenW = GetSystemMetrics(SM_CXSCREEN);
+    const int screenH = GetSystemMetrics(SM_CYSCREEN);
+    int w = kSimWindowWidth;
+    if (w > screenW) w = screenW;
+    int h = screenH;
+    if (h < 320) h = 320;
+    int x = screenW - w;
+    if (x < 0) x = 0;
+
+    g_simHwnd = CreateWindowExW(WS_EX_APPWINDOW, kSimWindowClass, kSimWindowTitle,
+                                WS_POPUP | WS_CAPTION | WS_SYSMENU,
+                                x, 0, w, h, owner, nullptr, instance, nullptr);
+    if (!g_simHwnd) {
+        diag::Log(L"SIM", L"CreateWindow failed err=%lu", GetLastError());
+        MessageBoxW(owner, L"无法创建配装模拟器窗口。", kSimWindowTitle, MB_ICONERROR | MB_OK);
+        return false;
+    }
+    ShowWindow(g_simHwnd, SW_SHOW);
+    UpdateWindow(g_simHwnd);
+    diag::Log(L"SIM", L"open window %dx%d at (%d,0) hwnd=%p", w, h, x, g_simHwnd);
+
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const std::wstring userData = data + L"\\WebView2";
+    EnsureDirectory(userData);
+    EnvHandler* eh = new EnvHandler();
+    const HRESULT hr = g_createEnv(nullptr, userData.c_str(), nullptr, eh);
+    eh->Release();
+    if (FAILED(hr)) {
+        diag::Log(L"SIM", L"create environment failed hr=0x%08lX", static_cast<unsigned long>(hr));
+        MessageBoxW(g_simHwnd,
+                    L"无法启动内置配装模拟器：需要 Microsoft Edge WebView2 运行时。\n"
+                    L"Windows 11 通常已自带；如缺失请安装 WebView2 Runtime 后重试。",
+                    kSimWindowTitle, MB_ICONERROR | MB_OK);
+        DestroyWindow(g_simHwnd);
+        return false;
+    }
+    return true;
+}
+
+void ShutdownSimulator() {
+    if (g_simHwnd && IsWindow(g_simHwnd)) {
+        DestroyWindow(g_simHwnd);
+    }
+    g_simHwnd = nullptr;
+    ReleaseWebView();
+}
+
+bool IsSimulatorWindowOpen() {
+    return g_simHwnd != nullptr && IsWindow(g_simHwnd) != FALSE;
+}
+
+} // namespace nrfw::slim

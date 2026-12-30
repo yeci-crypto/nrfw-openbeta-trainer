@@ -258,6 +258,22 @@ if ((Test-Path $PackWebScript) -and -not $Slim) {
     }
 }
 
+# 0c. Slim only: fetch the latest published loadout simulator HTML (embedded
+# at build time; ETag-cached, falls back to the last downloaded copy offline).
+if ($Slim) {
+    $FetchSimScript = Join-Path $ScriptsDir "fetch_simulator.mjs"
+    if (Test-Path $FetchSimScript) {
+        if ($NodeExe -eq "") {
+            throw "Node.js not found to run $FetchSimScript"
+        }
+        Write-Host "[0c/3] Updating embedded loadout simulator (scripts/fetch_simulator.mjs)..."
+        & $NodeExe $FetchSimScript
+        if ($LASTEXITCODE -ne 0) {
+            throw "Simulator HTML fetch failed with exit code $LASTEXITCODE"
+        }
+    }
+}
+
 # 1. Compile Win32 resources (manifest + version info + embedded nrfw_assets.pak)
 $RcFile  = if ($Slim) { Join-Path $SrcDir "slim.rc" } else { Join-Path $SrcDir "app.rc" }
 $ResFile = Join-Path $ObjDir "app.res"
@@ -289,6 +305,7 @@ if ($Slim) {
         (Join-Path $SrcDir "slim_autoupdate.cpp"),
         (Join-Path $SrcDir "slim_bridge.cpp"),
         (Join-Path $SrcDir "slim_npc_catalog.cpp"),
+        (Join-Path $SrcDir "slim_simulator.cpp"),
         (Join-Path $SrcDir "slim_diag.cpp"),
         (Join-Path $SrcDir "slim_main.cpp")
     )
@@ -340,7 +357,8 @@ $CompileArgs = @(
     "-municode",
     "-static",
     "-Wl,--subsystem,windows",
-    "-I$SrcDir"
+    "-I$SrcDir",
+    ("-I" + (Join-Path $SrcDir "slim_third_party"))
 ) + $OptFlags + $Sources + $LinkInputs + @(
     "-o", $StageExe,
     "-luser32",

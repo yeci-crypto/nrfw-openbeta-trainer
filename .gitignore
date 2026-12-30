@@ -22,3 +22,6 @@ android/local.properties
 /src/web_assets.pak
 /android/app/src/main/assets/web/
 /android/app/src/main/assets/nrfw_assets.pak
+# Simulator HTML fetched at build time by scripts/fetch_simulator.mjs
+/src/slim_simulator.html
+/src/slim_simulator.html.etag

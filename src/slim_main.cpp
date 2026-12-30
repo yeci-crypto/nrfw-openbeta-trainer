@@ -24,6 +24,7 @@
 #include "moonknight_venompool_provenance.hpp"
 #include "slim_diag.hpp"
 #include "slim_radar.hpp"
+#include "slim_simulator.hpp"
 #include "theme.hpp"
 #include "trainer_api.hpp"
 
@@ -101,7 +102,6 @@ constexpr COLORREF kPendingCol = RGB(0xFF, 0x8C, 0x42); // clickable abnormal-lo
 constexpr COLORREF kUpdateCol = RGB(0x9E, 0xD8, 0xFF); // version / auto-update status message
 constexpr COLORREF kUpdateWarnCol = RGB(0xFF, 0xB8, 0x6A); // auto-update unavailable / failed message
 constexpr ULONGLONG kMsgRotateMs = 30000; // message strip slot length (30 s)
-constexpr const wchar_t* kSimulatorUrl = L"https://yeci-crypto.github.io/nrftw-simulator/";
 constexpr const wchar_t* kReleasesUrl = L"https://github.com/yeci-crypto/nrfw-openbeta-trainer/releases/latest";
 
 enum HitId : int {
@@ -112,7 +112,8 @@ enum HitId : int {
     H_MAPCFG,    // 5 o'clock: minimap marker config panel
     H_LIST,      // 6 o'clock: shortcut message list panel
     H_SETTINGS,  // 7 o'clock: settings panel
-    H_CLOSE,     // 8 o'clock: close
+    H_CLOSE,     // 4 o'clock: close
+    H_SIMULATOR, // 8 o'clock: built-in loadout simulator window
     H_MM_SHORTCUTS,
     H_MM_VENDOR,
     H_MM_NPC,
@@ -479,6 +480,7 @@ struct Layout {
     RECT listBtn{};
     RECT settingsBtn{};
     RECT closeBtn{};
+    RECT simBtn{};
     RECT mapCfg{};
     RECT list{};
     RECT settings{};
@@ -505,12 +507,13 @@ Layout ComputeLayout() {
     L.map = Sc(0, 0, WIN_W, MAP_AREA_H);
     L.msg = Sc(0, MAP_AREA_H, WIN_W, TOP_H);
 
-    // Four circular buttons ride the minimap circle: minimap config(5),
-    // list(6), settings(7), close(8).
+    // Five circular buttons ride the minimap circle: close(4), minimap config(5),
+    // list(6), settings(7), built-in loadout simulator(8).
+    L.closeBtn = RimButtonRect(4);
     L.cfgBtn = RimButtonRect(5);
     L.listBtn = RimButtonRect(6);
     L.settingsBtn = RimButtonRect(7);
-    L.closeBtn = RimButtonRect(8);
+    L.simBtn = RimButtonRect(8);
 
     int y = TOP_H;
     if (g.showMapCfg) {
@@ -615,6 +618,26 @@ void DrawCloseIcon(HDC dc, int cx, int cy, COLORREF col, int radius = 0) {
     LineTo(dc, cx + r + 1, cy + r + 1);
     MoveToEx(dc, cx + r, cy - r, nullptr);
     LineTo(dc, cx - r - 1, cy + r + 1);
+    SelectObject(dc, op);
+    DeleteObject(pen);
+}
+
+// Gem / diamond icon for the built-in loadout simulator button.
+void DrawSimulatorIcon(HDC dc, int cx, int cy, COLORREF col, int radius = 0) {
+    const int r = radius > 0 ? radius : S(5);
+    const int r2 = r / 2;
+    HPEN pen = CreatePen(PS_SOLID, std::max(1, S(1)), col);
+    HGDIOBJ op = SelectObject(dc, pen);
+    POINT gem[5] = {
+        {cx - r, cy - r2}, {cx - r2, cy - r}, {cx + r2, cy - r}, {cx + r, cy - r2}, {cx, cy + r},
+    };
+    Polyline(dc, gem, 5);
+    MoveToEx(dc, gem[4].x, gem[4].y, nullptr);
+    LineTo(dc, gem[0].x, gem[0].y);
+    MoveToEx(dc, cx - r, cy - r2, nullptr);
+    LineTo(dc, cx + r, cy - r2);
+    MoveToEx(dc, cx, cy - r2, nullptr);
+    LineTo(dc, cx, cy + r);
     SelectObject(dc, op);
     DeleteObject(pen);
 }
@@ -951,6 +974,14 @@ void DrawMinimapUi(HDC dc, const Layout& L) {
     const COLORREF iconCol = RGB(0xEC, 0xE8, 0xE8);
     const COLORREF iconHover = RGB(0xFF, 0xFF, 0xFF);
 
+    // 4 o'clock: close (right-hand side, matching standard Windows window controls).
+    {
+        const bool hov = IsHover(H_CLOSE, 0);
+        DrawCircleButtonFace(dc, L.closeBtn, hov, false);
+        const int cx = (L.closeBtn.left + L.closeBtn.right) / 2, cy = (L.closeBtn.top + L.closeBtn.bottom) / 2;
+        DrawCloseIcon(dc, cx, cy, hov ? iconHover : iconCol, S(4));
+        AddHit(H_CLOSE, L.closeBtn, 0, true);
+    }
     // 5 o'clock: minimap marker config panel.
     {
         const bool hov = IsHover(H_MAPCFG, 0);
@@ -975,13 +1006,13 @@ void DrawMinimapUi(HDC dc, const Layout& L) {
         DrawSlidersIcon(dc, cx, cy, hov ? iconHover : iconCol);
         AddHit(H_SETTINGS, L.settingsBtn, 0, true);
     }
-    // 8 o'clock: close.
+    // 8 o'clock: built-in loadout simulator window.
     {
-        const bool hov = IsHover(H_CLOSE, 0);
-        DrawCircleButtonFace(dc, L.closeBtn, hov, false);
-        const int cx = (L.closeBtn.left + L.closeBtn.right) / 2, cy = (L.closeBtn.top + L.closeBtn.bottom) / 2;
-        DrawCloseIcon(dc, cx, cy, hov ? iconHover : iconCol, S(4));
-        AddHit(H_CLOSE, L.closeBtn, 0, true);
+        const bool hov = IsHover(H_SIMULATOR, 0);
+        DrawCircleButtonFace(dc, L.simBtn, hov, slim::IsSimulatorWindowOpen());
+        const int cx = (L.simBtn.left + L.simBtn.right) / 2, cy = (L.simBtn.top + L.simBtn.bottom) / 2;
+        DrawSimulatorIcon(dc, cx, cy, hov ? iconHover : iconCol, S(5));
+        AddHit(H_SIMULATOR, L.simBtn, 0, true);
     }
 
     // Message strip below the minimap: 30 s slots. The first three cycles each
@@ -1031,7 +1062,7 @@ void DrawMinimapUi(HDC dc, const Layout& L) {
     int clickHit = H_NONE;
     auto resolve = [&](int kind) -> bool {
         if (kind == 2) {
-            stripText = L"恶意不息配装管理器在线版，点击打开";
+            stripText = L"恶意不息配装模拟器，点击打开";
             col = IsHover(H_MSG_SIM, 0) ? RGB(0xFF, 0xFF, 0xFF) : kSimLinkCol;
             clickHit = H_MSG_SIM;
             return true;
@@ -1219,8 +1250,8 @@ void Activate(int id, int arg) {
     slim::diag::Log(L"UI", L"activate id=%d arg=%d", id, arg);
     const auto snap = g.engine->GetSnapshot();
     if (id == H_MSG_SIM) {
-        slim::diag::Log(L"UI", L"open simulator link: %ls", kSimulatorUrl);
-        ShellExecuteW(nullptr, L"open", kSimulatorUrl, nullptr, nullptr, SW_SHOWNORMAL);
+        slim::diag::Log(L"UI", L"open built-in simulator (message strip)");
+        slim::OpenSimulatorWindow(g.inst, g.hwnd);
         InvalidateRect(g.hwnd, nullptr, FALSE);
         return;
     } else if (id == H_MSG_ABNORMAL) {
@@ -1284,6 +1315,9 @@ void Activate(int id, int arg) {
     } else if (id == H_CLOSE) {
         PostMessageW(g.hwnd, WM_CLOSE, 0, 0);
         return;
+    } else if (id == H_SIMULATOR) {
+        slim::diag::Log(L"UI", L"open built-in simulator (8 o'clock)");
+        slim::OpenSimulatorWindow(g.inst, g.hwnd);
     } else if (id == H_PARRY) {
         g.cfg.parry = std::clamp(arg, 0, static_cast<int>(slim::kLevelCount) - 1);
         SaveConfig();
@@ -1688,6 +1722,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+    slim::ShutdownSimulator();
     g.engine.reset();
     g.visualRadar.Invalidate();
     g.assets.Shutdown();

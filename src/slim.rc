@@ -15,6 +15,8 @@
 1 24 "app.manifest"
 101 ICON "slim_app.ico"
 201 RCDATA "nrfw_assets.pak"
+202 RCDATA "slim_simulator.html"
+203 RCDATA "slim_third_party/WebView2Loader.dll"
 
 1 VERSIONINFO
 FILEVERSION     0,4,9,0
