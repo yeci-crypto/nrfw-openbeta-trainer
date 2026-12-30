@@ -24,6 +24,7 @@
 #include "moonknight_venompool_provenance.hpp"
 #include "slim_diag.hpp"
 #include "slim_radar.hpp"
+#include "slim_game_sync.hpp"
 #include "slim_simulator.hpp"
 #include "theme.hpp"
 #include "trainer_api.hpp"
@@ -1709,6 +1710,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     }
     slim::diag::Log(L"ENGINE", L"engine started");
     g.engine->SetShortcutsScanEnabled(true);
+    // Built-in simulator "sync from game" button: read the latest snapshot on demand.
+    slim::SetSimulatorSyncProvider([]() -> std::string {
+        if (!g.engine) return {};
+        const LiveSnapshot snap = g.engine->GetSnapshot();
+        return slim::BuildSimulatorSyncPayload(snap);
+    });
     ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     SetWindowPos(hwnd, g.topmost ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);

@@ -306,6 +306,7 @@ if ($Slim) {
         (Join-Path $SrcDir "slim_bridge.cpp"),
         (Join-Path $SrcDir "slim_npc_catalog.cpp"),
         (Join-Path $SrcDir "slim_simulator.cpp"),
+        (Join-Path $SrcDir "slim_game_sync.cpp"),
         (Join-Path $SrcDir "slim_diag.cpp"),
         (Join-Path $SrcDir "slim_main.cpp")
     )

@@ -24,6 +24,7 @@ constexpr int kSimWindowWidth = 1600; // preferred/max width in pixels; height =
 constexpr int kSimWindowGap = 8;      // gap kept from the minimap window's edge
 constexpr int kResSimulatorHtml = 202;
 constexpr int kResWebView2Loader = 203;
+constexpr int kResSyncBridge = 204;
 constexpr wchar_t kSimVirtualHost[] = L"sim.local";
 constexpr wchar_t kSimStartUrl[] = L"https://sim.local/index.html";
 
@@ -42,6 +43,7 @@ std::wstring g_htmlDir;
 std::wstring g_htmlPath;
 bool g_classRegistered = false;
 bool g_navLogged = false;
+std::function<std::string()> g_syncProvider;
 
 std::wstring LocalAppDataDir() {
     wchar_t buf[MAX_PATH] = {};
@@ -82,6 +84,80 @@ bool WriteResourceToFile(HINSTANCE instance, int resId, const std::wstring& dest
     return ok && written == size;
 }
 
+bool ReadResourceBytes(HINSTANCE instance, int resId, std::string& out) {
+    out.clear();
+    const HRSRC res = FindResourceW(instance, MAKEINTRESOURCEW(resId), RT_RCDATA);
+    if (!res) return false;
+    const DWORD size = SizeofResource(instance, res);
+    const HGLOBAL handle = LoadResource(instance, res);
+    const void* data = handle ? LockResource(handle) : nullptr;
+    if (!data || size == 0) return false;
+    out.assign(static_cast<const char*>(data), size);
+    return true;
+}
+
+std::string Base64Encode(const std::string& in) {
+    static const char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((in.size() + 2) / 3) * 4);
+    size_t i = 0;
+    while (i + 2 < in.size()) {
+        const unsigned int v = (static_cast<unsigned char>(in[i]) << 16) |
+                               (static_cast<unsigned char>(in[i + 1]) << 8) |
+                               static_cast<unsigned char>(in[i + 2]);
+        out.push_back(tbl[(v >> 18) & 63]);
+        out.push_back(tbl[(v >> 12) & 63]);
+        out.push_back(tbl[(v >> 6) & 63]);
+        out.push_back(tbl[v & 63]);
+        i += 3;
+    }
+    const size_t rem = in.size() - i;
+    if (rem == 1) {
+        const unsigned int v = static_cast<unsigned char>(in[i]) << 16;
+        out.push_back(tbl[(v >> 18) & 63]);
+        out.push_back(tbl[(v >> 12) & 63]);
+        out += "==";
+    } else if (rem == 2) {
+        const unsigned int v = (static_cast<unsigned char>(in[i]) << 16) |
+                               (static_cast<unsigned char>(in[i + 1]) << 8);
+        out.push_back(tbl[(v >> 18) & 63]);
+        out.push_back(tbl[(v >> 12) & 63]);
+        out.push_back(tbl[(v >> 6) & 63]);
+        out.push_back('=');
+    }
+    return out;
+}
+
+// Writes the embedded simulator HTML with the sync bridge injected inside the
+// page's main IIFE (so it can use the simulator's own state/functions). The
+// anchor is the IIFE close right before the final </script>.
+bool WriteSimulatorHtml(HINSTANCE instance, const std::wstring& dest) {
+    std::string raw;
+    if (!ReadResourceBytes(instance, kResSimulatorHtml, raw)) return false;
+    std::string bridge;
+    if (!ReadResourceBytes(instance, kResSyncBridge, bridge)) {
+        diag::Log(L"SIM", L"sync bridge resource missing; page loaded without sync button");
+        bridge.clear();
+    }
+    if (!bridge.empty()) {
+        const std::string anchor = "\n})();\n\n</script>";
+        const size_t pos = raw.rfind(anchor);
+        if (pos == std::string::npos) {
+            diag::Log(L"SIM", L"sync bridge anchor not found; page loaded without sync button");
+        } else {
+            raw.insert(pos, "\n" + bridge + "\n");
+            diag::Log(L"SIM", L"sync bridge injected (%zu bytes)", bridge.size());
+        }
+    }
+    const HANDLE file = CreateFileW(dest.c_str(), GENERIC_WRITE, 0, nullptr,
+                                    CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    const BOOL ok = WriteFile(file, raw.data(), static_cast<DWORD>(raw.size()), &written, nullptr);
+    CloseHandle(file);
+    return ok && written == raw.size();
+}
+
 void ApplyBounds() {
     if (!g_ctrl || !g_simHwnd) return;
     RECT rc{};
@@ -105,6 +181,56 @@ void ReleaseWebView() {
     }
     g_navLogged = false;
 }
+
+void TriggerGameSync() {
+    if (!g_wv) return;
+    std::string payload = "{\"ok\":false,\"reason\":\"not_in_world\"}";
+    if (g_syncProvider) {
+        std::string fromGame = g_syncProvider();
+        if (!fromGame.empty()) payload = std::move(fromGame);
+    }
+    const std::string b64 = Base64Encode(payload);
+    std::wstring script = L"window.__nrfwApplySync && window.__nrfwApplySync(\"";
+    script.append(b64.begin(), b64.end());
+    script += L"\")";
+    const HRESULT hr = g_wv->ExecuteScript(script.c_str(), nullptr);
+    diag::Log(L"SIM", L"sync request payload=%zu bytes hr=0x%08lX", payload.size(),
+              static_cast<unsigned long>(hr));
+}
+
+class WebMsgHandler final : public ICoreWebView2WebMessageReceivedEventHandler {
+    LONG ref_ = 1;
+
+public:
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (riid == IID_IUnknown || riid == IID_ICoreWebView2WebMessageReceivedEventHandler) {
+            *ppv = this;
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return static_cast<ULONG>(InterlockedIncrement(&ref_)); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const LONG c = InterlockedDecrement(&ref_);
+        if (c == 0) delete this;
+        return static_cast<ULONG>(c);
+    }
+    HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* args) override {
+        if (!args) return S_OK;
+        LPWSTR msg = nullptr;
+        if (FAILED(args->TryGetWebMessageAsString(&msg)) || !msg) return S_OK;
+        const std::wstring text(msg);
+        CoTaskMemFree(msg);
+        if (text.find(L"nrfw-sync-request") != std::wstring::npos) {
+            TriggerGameSync();
+        } else if (text.find(L"nrfw-sync-result") != std::wstring::npos) {
+            diag::Log(L"SIM", L"sync result: %ls", text.substr(0, 400).c_str());
+        }
+        return S_OK;
+    }
+};
 
 class NavHandler final : public ICoreWebView2NavigationCompletedEventHandler {
     LONG ref_ = 1;
@@ -175,6 +301,16 @@ public:
             return S_OK;
         }
         g_wv->AddRef();
+
+        ICoreWebView2Settings* settings = nullptr;
+        if (SUCCEEDED(g_wv->get_Settings(&settings)) && settings) {
+            settings->put_IsWebMessageEnabled(TRUE);
+            settings->Release();
+        }
+        WebMsgHandler* mh = new WebMsgHandler();
+        EventRegistrationToken msgToken{};
+        g_wv->add_WebMessageReceived(mh, &msgToken);
+        mh->Release();
 
         NavHandler* nh = new NavHandler();
         EventRegistrationToken token{};
@@ -300,6 +436,14 @@ bool EnsureLoader(HINSTANCE instance, std::wstring& error) {
 
 } // namespace
 
+void RequestSimulatorGameSync() {
+    TriggerGameSync();
+}
+
+void SetSimulatorSyncProvider(std::function<std::string()> provider) {
+    g_syncProvider = std::move(provider);
+}
+
 bool OpenSimulatorWindow(HINSTANCE instance, HWND owner) {
     if (!instance) instance = GetModuleHandleW(nullptr);
     if (g_simHwnd && IsWindow(g_simHwnd)) {
@@ -316,7 +460,7 @@ bool OpenSimulatorWindow(HINSTANCE instance, HWND owner) {
     g_htmlPath = g_htmlDir + L"\\index.html";
 
     std::wstring error;
-    if (!WriteResourceToFile(instance, kResSimulatorHtml, g_htmlPath)) {
+    if (!WriteSimulatorHtml(instance, g_htmlPath)) {
         error = L"内置配装模拟器页面缺失。";
     } else {
         EnsureLoader(instance, error);

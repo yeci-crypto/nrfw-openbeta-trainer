@@ -9,8 +9,18 @@
 #pragma once
 
 #include <windows.h>
+#include <functional>
+#include <string>
 
 namespace nrfw::slim {
+
+// Supplies the JSON payload for the page's floating "sync from game" button
+// (see slim_game_sync.hpp). Invoked on the UI thread when the page asks.
+void SetSimulatorSyncProvider(std::function<std::string()> provider);
+
+// Pushes the current provider payload into the open simulator page (same path
+// as the floating "从游戏同步" button). No-op when the window is closed.
+void RequestSimulatorGameSync();
 
 // Opens (or focuses) the simulator window. Returns false if the embedded
 // assets / WebView2 runtime are unavailable (a message box explains why).
