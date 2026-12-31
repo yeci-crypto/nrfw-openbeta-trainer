@@ -220,7 +220,7 @@ public:
 
         bool mapped = false;
         if (showBackdrop && terrain) {
-            const float pxPerMeter = static_cast<float>(radius) / kRangeMeters;
+            const float pxPerMeter = static_cast<float>(radius) / style.rangeMeters;
             mapped = PaintTerrain(*terrain, cx - rect.left, cy - rect.top, radius,
                                   u, v, pxPerMeter, trench);
             if (!mapped) {
@@ -228,7 +228,7 @@ public:
                 EnsureBg(dc, w, h, dpi);
             }
         } else if (showBackdrop && mapBitmap) {
-            const float pxPerMeter = static_cast<float>(radius) / kRangeMeters;
+            const float pxPerMeter = static_cast<float>(radius) / style.rangeMeters;
             // Interior/cave maps are smaller than the 120 m radar disc and carry a
             // pure-black surround; paint the disc black so the texture's square
             // edge blends into the background instead of showing a dark box.
@@ -289,7 +289,7 @@ public:
         }
 
 
-        const float pxPerMeter = static_cast<float>(radius) / kRangeMeters;
+        const float pxPerMeter = static_cast<float>(radius) / style.rangeMeters;
 
         // Quest / bounty areas: approximate translucent circle (1/2-tone hatch plus a thin
         // outline), clipped to the minimap disc. Radius comes from the game's marker data;
@@ -300,7 +300,7 @@ public:
                 const float dx = mk.x - poseX_, dz = mk.z - poseZ_;
                 if (!std::isfinite(dx) || !std::isfinite(dz)) continue;
                 const float areaR = std::isfinite(mk.radius) && mk.radius > 0.0f ? mk.radius : 15.0f;
-                if (std::hypot(dx, dz) - areaR > kRangeMeters) continue;
+                if (std::hypot(dx, dz) - areaR > style.rangeMeters) continue;
                 const int px = cx + std::lround(dx * pxPerMeter);
                 const int py = cy - std::lround(dz * pxPerMeter);
                 const int pr = std::max(S(3), static_cast<int>(std::lround(areaR * pxPerMeter)));
@@ -330,7 +330,7 @@ public:
                 const float dx = mk.x - poseX_, dz = mk.z - poseZ_;
                 if (!std::isfinite(dx) || !std::isfinite(dz)) continue;
                 const float horiz = std::hypot(dx, dz);
-                if (horiz > kRangeMeters) continue;
+                if (horiz > style.rangeMeters) continue;
                 const int px = cx + std::lround(dx * pxPerMeter);
                 const int py = cy - std::lround(dz * pxPerMeter);
                 if ((px - cx) * (px - cx) + (py - cy) * (py - cy) >= radius * radius) continue;
@@ -354,7 +354,7 @@ public:
         // High-contrast shortcut markers.
         if (style.showShortcuts && snap.inWorld && snap.shortcuts && poseValid_) {
             for (const auto& sc : *snap.shortcuts) {
-                if (!std::isfinite(sc.distance) || sc.distance > kRangeMeters) continue;
+                if (!std::isfinite(sc.distance) || sc.distance > style.rangeMeters) continue;
                 const bool absolute = (sc.x != 0.0f || sc.z != 0.0f);
                 const float dx = absolute ? sc.x - poseX_ : sc.dx;
                 const float dz = absolute ? sc.z - poseZ_ : sc.dz;
@@ -375,7 +375,7 @@ public:
         }
 
 
-        // Finley (roaming merchant NPC): always-on bright yellow star when within 120 m.
+        // Finley (roaming merchant NPC): always-on bright yellow star within the radar range.
         // Not exposed in the marker config panel.
         if (snap.inWorld && snap.finley.liveStateResolved && poseValid_) {
             const auto& fn = snap.finley;
@@ -385,7 +385,7 @@ public:
                 const float dx = fn.x - poseX_, dz = fn.z - poseZ_;
                 if (std::isfinite(dx) && std::isfinite(dz)) {
                     const float horiz = std::hypot(dx, dz);
-                    if (horiz <= kRangeMeters) {
+                    if (horiz <= style.rangeMeters) {
                         const int px = cx + std::lround(dx * pxPerMeter);
                         const int py = cy - std::lround(dz * pxPerMeter);
                         if ((px - cx) * (px - cx) + (py - cy) * (py - cy) < radius * radius) {
@@ -416,7 +416,6 @@ public:
     }
 
 private:
-    static constexpr float kRangeMeters = 120.0f;
 
     void UpdatePose(const LiveSnapshot& snap) {
         const float x = snap.heroPosX, z = snap.heroPosZ;

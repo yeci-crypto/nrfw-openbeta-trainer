@@ -11,6 +11,10 @@ inline constexpr float kParryLevels[] = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f};
 inline constexpr float kProgressionLevels[] = {1.0f, 2.5f, 5.0f, 7.5f, 10.0f};
 inline constexpr int32_t kGatherLevels[] = {1, 3, 5, 8, 10};
 inline constexpr size_t kLevelCount = 5;
+// Minimap zoom presets: radius in meters covered by the radar disc (120 m default).
+inline constexpr float kMapRangeLevels[] = {30.0f, 60.0f, 120.0f, 180.0f, 240.0f};
+inline constexpr int kMapRangeCount = static_cast<int>(sizeof(kMapRangeLevels) / sizeof(kMapRangeLevels[0]));
+inline constexpr int kDefaultMapRangeIndex = 2; // 120 m
 inline constexpr float kMaxParryMultiplier = 5.0f;
 inline constexpr float kMinParryMultiplier = 1.0f;
 

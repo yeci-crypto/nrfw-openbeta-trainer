@@ -115,6 +115,8 @@ enum HitId : int {
     H_LIST,      // 6 o'clock: shortcut message list panel
     H_SETTINGS,  // 7 o'clock: settings panel
     H_CLOSE,     // 4 o'clock: close
+    H_ZOOM_IN,   // 9 o'clock: zoom in (smaller range)
+    H_ZOOM_OUT,  // 10 o'clock: zoom out (larger range)
     H_SIMULATOR, // 8 o'clock: built-in loadout simulator window
     H_MM_SHORTCUTS,
     H_MM_VENDOR,
@@ -153,6 +155,7 @@ struct SlimConfig {
     int weatherPreset = 0;
     int timePreset = 0;
     bool radar = false;
+    int zoom = slim::kDefaultMapRangeIndex; // index into kMapRangeLevels
     int posX = kNoPos;
     int posY = kNoPos;
     // Minimap marker visibility and icon shapes (0 diamond, 1 circle, 2 square, 3 triangle).
@@ -287,6 +290,7 @@ void LoadConfig() {
     if (!IsWeatherChoicePreset(g.cfg.weatherPreset)) g.cfg.weatherPreset = 0;
     g.cfg.timePreset = ReadInt(text, L"timePreset", 0, 0, kTimePresetCount - 1);
     g.cfg.radar = ReadInt(text, L"radar", 0, 0, 1) != 0;
+    g.cfg.zoom = ReadInt(text, L"zoom", slim::kDefaultMapRangeIndex, 0, slim::kMapRangeCount - 1);
     g.cfg.posX = ReadInt(text, L"posX", kNoPos, -32000, 32000);
     g.cfg.posY = ReadInt(text, L"posY", kNoPos, -32000, 32000);
     g.cfg.mmShortcuts = ReadInt(text, L"mmShortcuts", 1, 0, 1) != 0;
@@ -333,11 +337,11 @@ void SaveConfig() {
     const int n = std::snprintf(head, sizeof(head),
         "{\n  \"parry\": %d,\n  \"exp\": %d,\n  \"insight\": %d,\n  \"gather\": %d,\n"
         "  \"weatherPreset\": %d,\n  \"timePreset\": %d,\n  \"radar\": %d,\n"
-        "  \"posX\": %d,\n  \"posY\": %d,\n"
+        "  \"zoom\": %d,\n  \"posX\": %d,\n  \"posY\": %d,\n"
         "  \"mmShortcuts\": %d,\n  \"mmVendor\": %d,\n  \"mmNpc\": %d,\n  \"mmQuest\": %d,\n  \"mmArea\": %d,\n  \"mmChest\": %d,\n"
         "  \"updateManifestUrl\": \"",
         g.cfg.parry, g.cfg.exp, g.cfg.insight, g.cfg.gather,
-        g.cfg.weatherPreset, g.cfg.timePreset, g.cfg.radar ? 1 : 0, g.cfg.posX, g.cfg.posY,
+        g.cfg.weatherPreset, g.cfg.timePreset, g.cfg.radar ? 1 : 0, g.cfg.zoom, g.cfg.posX, g.cfg.posY,
         g.cfg.mmShortcuts ? 1 : 0, g.cfg.mmVendor ? 1 : 0, g.cfg.mmNpc ? 1 : 0,
         g.cfg.mmQuest ? 1 : 0, g.cfg.mmArea ? 1 : 0, g.cfg.mmChest ? 1 : 0);
     if (n <= 0) return;
@@ -414,9 +418,10 @@ bool RebuildRadarRows() {
     const size_t oldCount = g.rows.size();
     g.rows.clear();
     if (g.snap.shortcuts) {
+        const float range = slim::kMapRangeLevels[std::clamp(g.cfg.zoom, 0, slim::kMapRangeCount - 1)];
         std::vector<const ShortcutSnapshot*> picked;
         for (const auto& sc : *g.snap.shortcuts) {
-            if (sc.distance <= 120.0f) picked.push_back(&sc);
+            if (sc.distance <= range) picked.push_back(&sc);
         }
         std::sort(picked.begin(), picked.end(), [](const ShortcutSnapshot* a, const ShortcutSnapshot* b) {
             return a->distance < b->distance;
@@ -482,6 +487,8 @@ struct Layout {
     RECT listBtn{};
     RECT settingsBtn{};
     RECT closeBtn{};
+    RECT zoomInBtn{};
+    RECT zoomOutBtn{};
     RECT simBtn{};
     RECT mapCfg{};
     RECT list{};
@@ -512,6 +519,8 @@ Layout ComputeLayout() {
     // Five circular buttons ride the minimap circle: close(4), minimap config(5),
     // list(6), settings(7), built-in loadout simulator(8).
     L.closeBtn = RimButtonRect(4);
+    L.zoomInBtn = RimButtonRect(9);
+    L.zoomOutBtn = RimButtonRect(10);
     L.cfgBtn = RimButtonRect(5);
     L.listBtn = RimButtonRect(6);
     L.settingsBtn = RimButtonRect(7);
@@ -610,6 +619,22 @@ void DrawSegmented(HDC dc, const RECT& box, const std::vector<std::wstring>& lab
         else if (sel || hov) tc = kCtlTextOn;
         DrawText1(dc, labels[i], cell, g.fSmall, tc, DT_CENTER);
     }
+}
+
+// Plus (zoom in) / minus (zoom out) icon.
+void DrawZoomIcon(HDC dc, int cx, int cy, COLORREF col, bool plus) {
+    const int r = S(5);
+    const int penW = std::max(1, S(2));
+    HPEN pen = CreatePen(PS_SOLID, penW, col);
+    HGDIOBJ op = SelectObject(dc, pen);
+    MoveToEx(dc, cx - r, cy, nullptr);
+    LineTo(dc, cx + r + 1, cy);
+    if (plus) {
+        MoveToEx(dc, cx, cy - r, nullptr);
+        LineTo(dc, cx, cy + r + 1);
+    }
+    SelectObject(dc, op);
+    DeleteObject(pen);
 }
 
 void DrawCloseIcon(HDC dc, int cx, int cy, COLORREF col, int radius = 0) {
@@ -779,6 +804,7 @@ void DrawGearIcon(HDC dc, int cx, int cy, COLORREF col) {
 
 RadarMarkerStyle CurrentMarkerStyle() {
     RadarMarkerStyle st{};
+    st.rangeMeters = slim::kMapRangeLevels[std::clamp(g.cfg.zoom, 0, slim::kMapRangeCount - 1)];
     st.showShortcuts = g.cfg.mmShortcuts;
     st.showVendor = g.cfg.mmVendor;
     st.showNpc = g.cfg.mmNpc;
@@ -984,6 +1010,24 @@ void DrawMinimapUi(HDC dc, const Layout& L) {
         DrawCloseIcon(dc, cx, cy, hov ? iconHover : iconCol, S(4));
         AddHit(H_CLOSE, L.closeBtn, 0, true);
     }
+    // 9 o'clock: zoom in (narrower range).
+    {
+        const bool hov = IsHover(H_ZOOM_IN, 0);
+        const bool can = g.cfg.zoom > 0;
+        DrawCircleButtonFace(dc, L.zoomInBtn, hov, false);
+        const int cx = (L.zoomInBtn.left + L.zoomInBtn.right) / 2, cy = (L.zoomInBtn.top + L.zoomInBtn.bottom) / 2;
+        DrawZoomIcon(dc, cx, cy, can ? (hov ? iconHover : iconCol) : kCtlTextOff, true);
+        AddHit(H_ZOOM_IN, L.zoomInBtn, 0, can);
+    }
+    // 10 o'clock: zoom out (wider range).
+    {
+        const bool hov = IsHover(H_ZOOM_OUT, 0);
+        const bool can = g.cfg.zoom < slim::kMapRangeCount - 1;
+        DrawCircleButtonFace(dc, L.zoomOutBtn, hov, false);
+        const int cx = (L.zoomOutBtn.left + L.zoomOutBtn.right) / 2, cy = (L.zoomOutBtn.top + L.zoomOutBtn.bottom) / 2;
+        DrawZoomIcon(dc, cx, cy, can ? (hov ? iconHover : iconCol) : kCtlTextOff, false);
+        AddHit(H_ZOOM_OUT, L.zoomOutBtn, 0, can);
+    }
     // 5 o'clock: minimap marker config panel.
     {
         const bool hov = IsHover(H_MAPCFG, 0);
@@ -1127,7 +1171,12 @@ void DrawListPanel(HDC dc, const RECT& panel) {
         std::wstring msg;
         if (!g.snap.realmWriteAllowed) msg = L"共享 / 联机模式 · 雷达不可用";
         else if (!g.snap.shortcuts) msg = L"雷达初始化中…";
-        else msg = L"120 米内没有捷径";
+        else {
+            wchar_t buf[48]{};
+            swprintf(buf, 48, L"%.0f 米内没有捷径",
+                     static_cast<double>(slim::kMapRangeLevels[std::clamp(g.cfg.zoom, 0, slim::kMapRangeCount - 1)]));
+            msg = buf;
+        }
         DrawTextShadowed(dc, msg, panel, g.fSmall, kCtlLabel, DT_CENTER);
         return;
     }
@@ -1316,6 +1365,24 @@ void Activate(int id, int arg) {
         SaveConfig();
     } else if (id == H_CLOSE) {
         PostMessageW(g.hwnd, WM_CLOSE, 0, 0);
+        return;
+    } else if (id == H_ZOOM_IN) {
+        if (g.cfg.zoom > 0) {
+            --g.cfg.zoom;
+            SaveConfig();
+            RebuildRadarRows();
+            if (g.showList) ResizeToContent();
+            InvalidateRect(g.hwnd, nullptr, FALSE);
+        }
+        return;
+    } else if (id == H_ZOOM_OUT) {
+        if (g.cfg.zoom < slim::kMapRangeCount - 1) {
+            ++g.cfg.zoom;
+            SaveConfig();
+            RebuildRadarRows();
+            if (g.showList) ResizeToContent();
+            InvalidateRect(g.hwnd, nullptr, FALSE);
+        }
         return;
     } else if (id == H_SIMULATOR) {
         slim::diag::Log(L"UI", L"open built-in simulator (8 o'clock)");
