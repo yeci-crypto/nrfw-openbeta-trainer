@@ -1018,7 +1018,7 @@ std::wstring FinleyLocationText() {
 }
 
 // Current version plus update state for the strip. Normal state stays minimal
-// ("v0.5.0 已是最新版本"); update problems surface the reason and manual download.
+// ("v0.6.0 已是最新版本"); update problems surface the reason and manual download.
 std::wstring VersionUpdateText(bool& warn) {
     std::wstring version = slim::diag::Version();
     const std::wstring suffix = L"-slim";

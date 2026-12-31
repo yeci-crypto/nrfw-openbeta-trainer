@@ -50,7 +50,7 @@
 
 小地图下方有一条专用消息带，用来显示瞬时反馈与更新提示，不遮挡圆盘和按钮。展开的面板位于消息带下方，窗口高度会随内容自动调整。
 
-消息带会轮播当前版本号与自动更新状态：正常时只简洁显示 `v0.5.0 已是最新版本` 且不可点击；程序目录不可写或检查失败时才提示具体问题，并提示点击前往 Releases 手动下载。
+消息带会轮播当前版本号与自动更新状态：正常时只简洁显示 `v0.6.0 已是最新版本` 且不可点击；程序目录不可写或检查失败时才提示具体问题，并提示点击前往 Releases 手动下载。
 
 ---
 
@@ -158,8 +158,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\test-session.ps1
 
 ```json
 {
-  "version": "0.5.0",
-  "downloadUrl": "https://example.com/NRFW_Slim_Trainer_v0.5.0.exe",
+  "version": "0.6.0",
+  "downloadUrl": "https://example.com/NRFW_Slim_Trainer_v0.6.0.exe",
   "sha256": "64位十六进制SHA256",
   "size": 13416448,
   "updatedAt": "2026-12-30T00:00:00Z"
