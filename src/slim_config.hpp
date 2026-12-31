@@ -11,18 +11,20 @@ inline constexpr float kParryLevels[] = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f};
 inline constexpr float kProgressionLevels[] = {1.0f, 2.5f, 5.0f, 7.5f, 10.0f};
 inline constexpr int32_t kGatherLevels[] = {1, 3, 5, 8, 10};
 inline constexpr size_t kLevelCount = 5;
-// Minimap zoom presets: radius in meters covered by the radar disc (120 m default).
-inline constexpr float kMapRangeLevels[] = {30.0f, 60.0f, 120.0f, 180.0f, 240.0f};
+// Minimap zoom presets: radius in meters covered by the radar disc. Preset 1 is
+// the widest view and preset 5 is the closest (higher preset = smaller area shown).
+inline constexpr float kMapRangeLevels[] = {240.0f, 180.0f, 120.0f, 60.0f, 30.0f};
 inline constexpr int kMapRangeCount = static_cast<int>(sizeof(kMapRangeLevels) / sizeof(kMapRangeLevels[0]));
-inline constexpr int kDefaultMapRangeIndex = 2; // surface default: 120 m
-inline constexpr int kDefaultInteriorZoomIndex = 4; // interior default: 0.85 * map size (whole map visible with margin)
+inline constexpr int kDefaultMapRangeIndex = 2; // surface default: preset 3 = 120 m
+inline constexpr int kDefaultInteriorZoomIndex = 4; // interior default: preset 5 = 0.22 * map size (closest view)
 // Interior / cave maps are self-contained rooms (24-209 m across), so absolute
 // surface ranges would shrink a 40 m house to a dot. Inside an interior map the
-// same five zoom steps are applied relative to the map size instead:
-//   disc radius (m) = mapSize * kInteriorZoomFactors[step]
-// At the default step (0.42) the room fills most of the disc; the widest step
-// (0.85) shows the whole map with a small margin.
-inline constexpr float kInteriorZoomFactors[] = {0.22f, 0.30f, 0.42f, 0.60f, 0.85f};
+// same five zoom presets are applied relative to the map size instead, ordered
+// widest to closest like the surface presets:
+//   disc radius (m) = mapSize * kInteriorZoomFactors[preset]
+// Preset 1 (0.85) shows the whole map with a margin; preset 5 (0.22) is the
+// closest view (~2.3x magnification).
+inline constexpr float kInteriorZoomFactors[] = {0.85f, 0.60f, 0.42f, 0.30f, 0.22f};
 inline constexpr int kInteriorZoomCount = static_cast<int>(sizeof(kInteriorZoomFactors) / sizeof(kInteriorZoomFactors[0]));
 inline constexpr float InteriorRangeMeters(float mapSize, int zoomIndex) noexcept {
     const int i = zoomIndex < 0 ? 0 : (zoomIndex >= kInteriorZoomCount ? kInteriorZoomCount - 1 : zoomIndex);

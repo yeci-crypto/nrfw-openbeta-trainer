@@ -1051,19 +1051,19 @@ void DrawMinimapUi(HDC dc, const Layout& L) {
         DrawCloseIcon(dc, cx, cy, hov ? iconHover : iconCol, S(4));
         AddHit(H_CLOSE, L.closeBtn, 0, true);
     }
-    // 11 o'clock: zoom in (narrower range).
+    // 11 o'clock: zoom in (higher preset = smaller visible area).
     {
         const bool hov = IsHover(H_ZOOM_IN, 0);
-        const bool can = g.cfg.zoom > 0;
+        const bool can = g.cfg.zoom < slim::kMapRangeCount - 1;
         DrawCircleButtonFace(dc, L.zoomInBtn, hov, false);
         const int cx = (L.zoomInBtn.left + L.zoomInBtn.right) / 2, cy = (L.zoomInBtn.top + L.zoomInBtn.bottom) / 2;
         DrawZoomIcon(dc, cx, cy, can ? (hov ? iconHover : iconCol) : kCtlTextOff, true);
         AddHit(H_ZOOM_IN, L.zoomInBtn, 0, can);
     }
-    // 1 o'clock: zoom out (wider range).
+    // 1 o'clock: zoom out (lower preset = larger visible area).
     {
         const bool hov = IsHover(H_ZOOM_OUT, 0);
-        const bool can = g.cfg.zoom < slim::kMapRangeCount - 1;
+        const bool can = g.cfg.zoom > 0;
         DrawCircleButtonFace(dc, L.zoomOutBtn, hov, false);
         const int cx = (L.zoomOutBtn.left + L.zoomOutBtn.right) / 2, cy = (L.zoomOutBtn.top + L.zoomOutBtn.bottom) / 2;
         DrawZoomIcon(dc, cx, cy, can ? (hov ? iconHover : iconCol) : kCtlTextOff, false);
@@ -1407,16 +1407,16 @@ void Activate(int id, int arg) {
         PostMessageW(g.hwnd, WM_CLOSE, 0, 0);
         return;
     } else if (id == H_ZOOM_IN) {
-        if (g.cfg.zoom > 0) {
-            --g.cfg.zoom;
+        if (g.cfg.zoom < slim::kMapRangeCount - 1) {
+            ++g.cfg.zoom;
             RebuildRadarRows();
             if (g.showList) ResizeToContent();
             InvalidateRect(g.hwnd, nullptr, FALSE);
         }
         return;
     } else if (id == H_ZOOM_OUT) {
-        if (g.cfg.zoom < slim::kMapRangeCount - 1) {
-            ++g.cfg.zoom;
+        if (g.cfg.zoom > 0) {
+            --g.cfg.zoom;
             RebuildRadarRows();
             if (g.showList) ResizeToContent();
             InvalidateRect(g.hwnd, nullptr, FALSE);
