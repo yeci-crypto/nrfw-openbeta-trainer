@@ -15,7 +15,7 @@ inline constexpr size_t kLevelCount = 5;
 inline constexpr float kMapRangeLevels[] = {30.0f, 60.0f, 120.0f, 180.0f, 240.0f};
 inline constexpr int kMapRangeCount = static_cast<int>(sizeof(kMapRangeLevels) / sizeof(kMapRangeLevels[0]));
 inline constexpr int kDefaultMapRangeIndex = 2; // surface default: 120 m
-inline constexpr int kDefaultInteriorZoomIndex = 3; // interior default: 0.60 * map size (whole room visible)
+inline constexpr int kDefaultInteriorZoomIndex = 4; // interior default: 0.85 * map size (whole map visible with margin)
 // Interior / cave maps are self-contained rooms (24-209 m across), so absolute
 // surface ranges would shrink a 40 m house to a dot. Inside an interior map the
 // same five zoom steps are applied relative to the map size instead:
