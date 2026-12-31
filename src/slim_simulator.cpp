@@ -28,6 +28,7 @@
 #pragma clang diagnostic pop
 
 namespace nrfw::slim {
+void EnsurePrewarmWindow();
 namespace {
 
 constexpr wchar_t kSimWindowClass[] = L"NrfwSlimSimulator";
@@ -80,6 +81,9 @@ HFONT g_simTitleFont = nullptr;
 bool g_closeHover = false;
 bool g_closeTracking = false;
 HWND g_simPrevForeground = nullptr;
+HINSTANCE g_instance = nullptr;
+bool g_ctrlCreating = false;
+constexpr UINT kSimMsgReload = WM_APP + 7;
 
 void StartEnvironment();
 
@@ -432,8 +436,13 @@ DWORD WINAPI OnlineRefreshThreadProc(LPVOID param) {
                 diag::Log(L"SIM", L"online page activation failed (%zu bytes)", page.size());
                 continue;
             }
-            diag::Log(L"SIM", L"online page updated (%zu bytes) -> %ls; applies on next open",
-                      res.body.size(), url);
+            diag::Log(L"SIM", L"online page updated (%zu bytes) -> %ls", res.body.size(), url);
+            if (g_simHwnd && IsWindow(g_simHwnd) && !IsWindowVisible(g_simHwnd)) {
+                PostMessageW(g_simHwnd, kSimMsgReload, 0, 0);
+                diag::Log(L"SIM", L"hidden warm page reloading with updated HTML");
+            } else {
+                diag::Log(L"SIM", L"updated page applies on next simulator open");
+            }
         } else {
             diag::Log(L"SIM", L"online page unchanged (%zu bytes)", res.body.size());
         }
@@ -640,6 +649,7 @@ public:
         return static_cast<ULONG>(c);
     }
     HRESULT STDMETHODCALLTYPE Invoke(HRESULT hr, ICoreWebView2Controller* controller) override {
+        g_ctrlCreating = false;
         if (FAILED(hr) || !controller) {
             diag::Log(L"SIM", L"controller failed hr=0x%08lX", static_cast<unsigned long>(hr));
             return S_OK;
@@ -696,11 +706,13 @@ public:
 // Creates the WebView2 controller on the current simulator window when both
 // the window and the (possibly prewarmed) environment are ready.
 void CreateControllerIfReady() {
-    if (!g_env || !g_simHwnd || g_ctrl) return;
+    if (!g_env || !g_simHwnd || g_ctrl || g_ctrlCreating) return;
+    g_ctrlCreating = true;
     CtlHandler* ch = new CtlHandler();
     const HRESULT h = g_env->CreateCoreWebView2Controller(g_simHwnd, ch);
     ch->Release();
     if (FAILED(h)) {
+        g_ctrlCreating = false;
         diag::Log(L"SIM", L"CreateCoreWebView2Controller call failed hr=0x%08lX", static_cast<unsigned long>(h));
     }
 }
@@ -740,6 +752,7 @@ public:
         g_env = env;
         g_env->AddRef();
         diag::Log(L"SIM", L"environment ready%s", g_simHwnd ? L" (open request pending)" : L" (prewarmed)");
+        if (!g_simHwnd && g_instance && g_assetsReady) EnsurePrewarmWindow();
         CreateControllerIfReady();
         return S_OK;
     }
@@ -922,11 +935,17 @@ LRESULT CALLBACK SimWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_CLOSE:
-        // Restore focus while the simulator is still the foreground window (the
-        // process is therefore allowed to call SetForegroundWindow); restoring
-        // after DestroyWindow can be rejected by the foreground lock.
+        // Keep the window and its loaded WebView2 page alive but hidden: the next
+        // open only shows the window (instant) instead of re-creating the
+        // controller and re-parsing the ~4 MB simulator page.
+        ShowWindow(hwnd, SW_HIDE);
+        g_closeHover = false;
+        g_closeTracking = false;
         RestoreSimulatorForeground();
-        DestroyWindow(hwnd);
+        diag::Log(L"SIM", L"window hidden for reuse");
+        return 0;
+    case kSimMsgReload:
+        if (g_wv) g_wv->Reload();
         return 0;
     case WM_DESTROY:
         ReleaseWebView();
@@ -1002,14 +1021,17 @@ void SetSimulatorSyncProvider(std::function<std::string()> provider) {
 }
 
 // Extract the embedded page + loader and start the WebView2 environment ahead
-// of time, so the first click on the simulator button only has to create the
-// controller and navigate. Failures are silent (the normal open path reports
-// them); called on the UI thread from a one-shot timer after startup.
+// of time, then create the simulator window hidden and load the page into it so
+// the first click only has to show an already-rendered window. Failures are
+// silent (the normal open path reports them); called on the UI thread from a
+// one-shot timer after startup.
 void PrewarmSimulator(HINSTANCE instance) {
     if (!instance) instance = GetModuleHandleW(nullptr);
-    if (g_simHwnd || g_env || g_envCreating) return;
+    g_instance = instance;
+    if (g_simHwnd) return;
     const ULONGLONG t0 = GetTickCount64();
     if (!g_assetsReady) {
+        if (g_env || g_envCreating) return;
         const std::wstring data = DataDir();
         EnsureDirectory(data);
         g_htmlDir = data + L"\\simulator";
@@ -1029,14 +1051,113 @@ void PrewarmSimulator(HINSTANCE instance) {
     }
     StartEnvironment();
     StartOnlineRefresh(instance);
+    EnsurePrewarmWindow();
+}
+
+// Beside the minimap (never covering it): full work-area height, up to 1600 px
+// wide, on whichever side of the minimap has room.
+bool ComputeSimBounds(HWND owner, int& x, int& y, int& w, int& h, RECT& mapRect, RECT& work) {
+    bool haveMapRect = false;
+    if (owner && IsWindow(owner) && GetWindowRect(owner, &mapRect)) haveMapRect = true;
+    const HMONITOR mon = MonitorFromWindow(owner && IsWindow(owner) ? owner : nullptr,
+                                           MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (GetMonitorInfoW(mon, &mi)) {
+        work = mi.rcWork;
+    } else {
+        work = RECT{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+    }
+    if (!haveMapRect) mapRect = RECT{work.right, work.top, work.right, work.bottom};
+    w = kSimWindowWidth;
+    const int workW = static_cast<int>(work.right - work.left);
+    if (w > workW) w = workW;
+    h = static_cast<int>(work.bottom - work.top);
+    if (h < 320) h = 320;
+    const int gap = kSimWindowGap;
+    const int roomLeft = static_cast<int>(mapRect.left - work.left) - gap;
+    const int roomRight = static_cast<int>(work.right - mapRect.right) - gap;
+    if (roomLeft >= w) {
+        x = static_cast<int>(mapRect.left) - gap - w;
+    } else if (roomRight >= w) {
+        x = static_cast<int>(mapRect.right) + gap;
+    } else if (roomLeft >= roomRight) {
+        x = static_cast<int>(work.left);
+    } else {
+        x = static_cast<int>(work.right) - w;
+    }
+    y = static_cast<int>(work.top);
+    return true;
+}
+
+void CapturePrevForegroundExcluding() {
+    g_simPrevForeground = nullptr;
+    const HWND fg = GetForegroundWindow();
+    if (fg && IsWindow(fg)) {
+        DWORD fgPid = 0;
+        GetWindowThreadProcessId(fg, &fgPid);
+        if (fgPid != GetCurrentProcessId()) g_simPrevForeground = fg;
+    }
+}
+
+bool CreateSimulatorWindowInternal(HINSTANCE instance, HWND owner, bool show) {
+    if (!EnsureWindowClass(instance)) return false;
+    if (g_simHwnd && IsWindow(g_simHwnd)) return true;
+    int x = 0, y = 0, w = 0, h = 0;
+    RECT mapRect{}, work{};
+    ComputeSimBounds(owner, x, y, w, h, mapRect, work);
+    if (show) CapturePrevForegroundExcluding();
+    g_simHwnd = CreateWindowExW(WS_EX_APPWINDOW, kSimWindowClass, kSimWindowTitle,
+                                WS_POPUP, x, y, w, h, owner, nullptr, instance, nullptr);
+    if (!g_simHwnd) {
+        diag::Log(L"SIM", L"CreateWindow failed err=%lu", GetLastError());
+        return false;
+    }
+    if (show) {
+        ShowWindow(g_simHwnd, SW_SHOW);
+        UpdateWindow(g_simHwnd);
+        diag::Log(L"SIM", L"open window %dx%d at (%d,%d) map=(%ld,%ld,%ld,%ld) work=(%ld,%ld,%ld,%ld) hwnd=%p",
+                  w, h, x, y, mapRect.left, mapRect.top, mapRect.right, mapRect.bottom,
+                  work.left, work.top, work.right, work.bottom, g_simHwnd);
+    } else {
+        diag::Log(L"SIM", L"prewarm window created hidden %dx%d hwnd=%p", w, h, g_simHwnd);
+    }
+    if (g_env) {
+        CreateControllerIfReady();
+    } else {
+        StartEnvironment();
+    }
+    return true;
+}
+
+void EnsurePrewarmWindow() {
+    if (g_simHwnd || !g_assetsReady || !g_instance) return;
+    if (g_htmlDir.empty() || g_htmlPath.empty()) return;
+    CreateSimulatorWindowInternal(g_instance, nullptr, false);
 }
 
 bool OpenSimulatorWindow(HINSTANCE instance, HWND owner) {
     if (!instance) instance = GetModuleHandleW(nullptr);
+    g_instance = instance;
     if (g_simHwnd && IsWindow(g_simHwnd)) {
+        const bool visible = IsWindowVisible(g_simHwnd) != FALSE;
+        if (visible && !IsIconic(g_simHwnd)) {
+            ShowWindow(g_simHwnd, SW_SHOW);
+            SetForegroundWindow(g_simHwnd);
+            return true;
+        }
+        // Hidden warm window: reposition beside the minimap and show; the page
+        // is already loaded and rendered, so this is near-instant.
+        int x = 0, y = 0, w = 0, h = 0;
+        RECT mapRect{}, work{};
+        ComputeSimBounds(owner, x, y, w, h, mapRect, work);
+        CapturePrevForegroundExcluding();
+        SetWindowPos(g_simHwnd, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
         if (IsIconic(g_simHwnd)) ShowWindow(g_simHwnd, SW_RESTORE);
         ShowWindow(g_simHwnd, SW_SHOW);
-        SetForegroundWindow(g_simHwnd);
+        UpdateWindow(g_simHwnd);
+        if (!g_ctrl && g_env) CreateControllerIfReady();
+        diag::Log(L"SIM", L"show warm window %dx%d at (%d,%d) loaded=%d", w, h, x, y, g_ctrl ? 1 : 0);
         return true;
     }
 
@@ -1064,79 +1185,11 @@ bool OpenSimulatorWindow(HINSTANCE instance, HWND owner) {
         MessageBoxW(owner, L"无法注册恶意不息配装模拟器窗口。", kSimWindowTitle, MB_ICONERROR | MB_OK);
         return false;
     }
-
-    // Place the simulator beside the minimap (never covering it): full work-area
-    // height, up to 1600 px wide, on whichever side of the minimap has room.
-    RECT mapRect{};
-    bool haveMapRect = false;
-    if (owner && IsWindow(owner) && GetWindowRect(owner, &mapRect)) haveMapRect = true;
-    const HMONITOR mon = MonitorFromWindow(owner && IsWindow(owner) ? owner : nullptr,
-                                           MONITOR_DEFAULTTONEAREST);
-    MONITORINFO mi{};
-    mi.cbSize = sizeof(mi);
-    RECT work{};
-    if (GetMonitorInfoW(mon, &mi)) {
-        work = mi.rcWork;
-    } else {
-        work = RECT{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
-    }
-    if (!haveMapRect) {
-        // Fallback: right edge of the work area, not covering anything known.
-        mapRect = RECT{work.right, work.top, work.right, work.bottom};
-    }
-
-    int w = kSimWindowWidth;
-    const int workW = static_cast<int>(work.right - work.left);
-    if (w > workW) w = workW;
-    int h = static_cast<int>(work.bottom - work.top);
-    if (h < 320) h = 320;
-
-    const int gap = kSimWindowGap;
-    const int roomLeft = static_cast<int>(mapRect.left - work.left) - gap;
-    const int roomRight = static_cast<int>(work.right - mapRect.right) - gap;
-    int x = 0;
-    if (roomLeft >= w) {
-        x = static_cast<int>(mapRect.left) - gap - w;
-    } else if (roomRight >= w) {
-        x = static_cast<int>(mapRect.right) + gap;
-    } else if (roomLeft >= roomRight) {
-        // Not enough room on either side: keep the window on the wider side,
-        // flush to the work edge (may only happen on very narrow displays).
-        x = static_cast<int>(work.left);
-    } else {
-        x = static_cast<int>(work.right) - w;
-    }
-    const int y = static_cast<int>(work.top);
-
-    // Remember the external foreground window so closing the simulator can
-    // hand focus back through WinAPI (AttachThreadInput + SetForegroundWindow).
-    g_simPrevForeground = nullptr;
-    const HWND fgBefore = GetForegroundWindow();
-    if (fgBefore && IsWindow(fgBefore)) {
-        DWORD fgPid = 0;
-        GetWindowThreadProcessId(fgBefore, &fgPid);
-        if (fgPid != GetCurrentProcessId()) g_simPrevForeground = fgBefore;
-    }
-    g_simHwnd = CreateWindowExW(WS_EX_APPWINDOW, kSimWindowClass, kSimWindowTitle,
-                                WS_POPUP, x, y, w, h, owner, nullptr, instance, nullptr);
-    if (!g_simHwnd) {
-        diag::Log(L"SIM", L"CreateWindow failed err=%lu", GetLastError());
+    if (!CreateSimulatorWindowInternal(instance, owner, true)) {
         MessageBoxW(owner, L"无法创建恶意不息配装模拟器窗口。", kSimWindowTitle, MB_ICONERROR | MB_OK);
         return false;
     }
-    ShowWindow(g_simHwnd, SW_SHOW);
-    UpdateWindow(g_simHwnd);
-    diag::Log(L"SIM", L"open window %dx%d at (%d,%d) map=(%ld,%ld,%ld,%ld) work=(%ld,%ld,%ld,%ld) hwnd=%p",
-              w, h, x, y, mapRect.left, mapRect.top, mapRect.right, mapRect.bottom,
-              work.left, work.top, work.right, work.bottom, g_simHwnd);
-
-    if (g_env) {
-        diag::Log(L"SIM", L"using prewarmed environment");
-        CreateControllerIfReady();
-    } else {
-        // Starts the environment; EnvHandler creates the controller once ready.
-        StartEnvironment();
-    }
+    if (g_env && !g_ctrl && IsWindowVisible(g_simHwnd)) CreateControllerIfReady();
     return true;
 }
 
@@ -1160,7 +1213,8 @@ void ShutdownSimulator() {
 }
 
 bool IsSimulatorWindowOpen() {
-    return g_simHwnd != nullptr && IsWindow(g_simHwnd) != FALSE;
+    return g_simHwnd != nullptr && IsWindow(g_simHwnd) != FALSE &&
+           IsWindowVisible(g_simHwnd) != FALSE;
 }
 
 } // namespace nrfw::slim
