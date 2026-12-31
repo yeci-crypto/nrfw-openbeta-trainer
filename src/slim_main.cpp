@@ -155,7 +155,7 @@ struct SlimConfig {
     int weatherPreset = 0;
     int timePreset = 0;
     bool radar = false;
-    int zoom = slim::kDefaultMapRangeIndex; // index into kMapRangeLevels
+    int zoom = slim::kDefaultMapRangeIndex; // session-only zoom index into kMapRangeLevels (never persisted)
     int posX = kNoPos;
     int posY = kNoPos;
     // Minimap marker visibility and icon shapes (0 diamond, 1 circle, 2 square, 3 triangle).
@@ -290,7 +290,8 @@ void LoadConfig() {
     if (!IsWeatherChoicePreset(g.cfg.weatherPreset)) g.cfg.weatherPreset = 0;
     g.cfg.timePreset = ReadInt(text, L"timePreset", 0, 0, kTimePresetCount - 1);
     g.cfg.radar = ReadInt(text, L"radar", 0, 0, 1) != 0;
-    g.cfg.zoom = ReadInt(text, L"zoom", slim::kDefaultMapRangeIndex, 0, slim::kMapRangeCount - 1);
+    // Zoom is session-only (not persisted): always start at the surface default.
+    g.cfg.zoom = slim::kDefaultMapRangeIndex;
     g.cfg.posX = ReadInt(text, L"posX", kNoPos, -32000, 32000);
     g.cfg.posY = ReadInt(text, L"posY", kNoPos, -32000, 32000);
     g.cfg.mmShortcuts = ReadInt(text, L"mmShortcuts", 1, 0, 1) != 0;
@@ -337,11 +338,11 @@ void SaveConfig() {
     const int n = std::snprintf(head, sizeof(head),
         "{\n  \"parry\": %d,\n  \"exp\": %d,\n  \"insight\": %d,\n  \"gather\": %d,\n"
         "  \"weatherPreset\": %d,\n  \"timePreset\": %d,\n  \"radar\": %d,\n"
-        "  \"zoom\": %d,\n  \"posX\": %d,\n  \"posY\": %d,\n"
+        "  \"posX\": %d,\n  \"posY\": %d,\n"
         "  \"mmShortcuts\": %d,\n  \"mmVendor\": %d,\n  \"mmNpc\": %d,\n  \"mmQuest\": %d,\n  \"mmArea\": %d,\n  \"mmChest\": %d,\n"
         "  \"updateManifestUrl\": \"",
         g.cfg.parry, g.cfg.exp, g.cfg.insight, g.cfg.gather,
-        g.cfg.weatherPreset, g.cfg.timePreset, g.cfg.radar ? 1 : 0, g.cfg.zoom, g.cfg.posX, g.cfg.posY,
+        g.cfg.weatherPreset, g.cfg.timePreset, g.cfg.radar ? 1 : 0, g.cfg.posX, g.cfg.posY,
         g.cfg.mmShortcuts ? 1 : 0, g.cfg.mmVendor ? 1 : 0, g.cfg.mmNpc ? 1 : 0,
         g.cfg.mmQuest ? 1 : 0, g.cfg.mmArea ? 1 : 0, g.cfg.mmChest ? 1 : 0);
     if (n <= 0) return;
@@ -588,6 +589,32 @@ void PlaceWindowInitially() {
     x = std::clamp(x, static_cast<int>(work.left) - w + S(80), static_cast<int>(work.right) - S(80));
     y = std::clamp(y, static_cast<int>(work.top), static_cast<int>(work.bottom) - S(40));
     SetWindowPos(g.hwnd, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+// Zoom is session-only and context-bound: entering a building/cave resets it
+// to the interior default, returning to the surface (or Black Trench) resets it
+// to the surface default. Switching between two different interiors also resets.
+void SyncZoomContext() {
+    int ctx = -1; // -1 = outside the world, 0 = surface / Black Trench, 1 + map index = interior or cave
+    if (g.snap.inWorld && g.snap.heroPosValid &&
+        std::isfinite(g.snap.heroPosX) && std::isfinite(g.snap.heroPosZ)) {
+        ctx = 0;
+        if (const slim::InteriorMapInfo* interior = slim::FindInteriorMap(g.snap.heroPosX, g.snap.heroPosZ)) {
+            ctx = interior->index + 1;
+        }
+    }
+    static int lastCtx = -1;
+    if (ctx == lastCtx) return;
+    lastCtx = ctx;
+    if (ctx < 0) return; // leaving the world: reset happens on next entry
+    const int want = ctx == 0 ? slim::kDefaultMapRangeIndex : slim::kDefaultInteriorZoomIndex;
+    if (g.cfg.zoom == want) return;
+    g.cfg.zoom = want;
+    slim::diag::Log(L"MAP", L"zoom reset ctx=%d zoom=%d range=%.1f m", ctx, g.cfg.zoom,
+                    static_cast<double>(CurrentRangeMeters()));
+    RebuildRadarRows();
+    if (g.showList) ResizeToContent();
+    if (g.hwnd) InvalidateRect(g.hwnd, nullptr, FALSE);
 }
 
 // ------------------------------------------------------------- control art
@@ -1382,7 +1409,6 @@ void Activate(int id, int arg) {
     } else if (id == H_ZOOM_IN) {
         if (g.cfg.zoom > 0) {
             --g.cfg.zoom;
-            SaveConfig();
             RebuildRadarRows();
             if (g.showList) ResizeToContent();
             InvalidateRect(g.hwnd, nullptr, FALSE);
@@ -1391,7 +1417,6 @@ void Activate(int id, int arg) {
     } else if (id == H_ZOOM_OUT) {
         if (g.cfg.zoom < slim::kMapRangeCount - 1) {
             ++g.cfg.zoom;
-            SaveConfig();
             RebuildRadarRows();
             if (g.showList) ResizeToContent();
             InvalidateRect(g.hwnd, nullptr, FALSE);
@@ -1567,6 +1592,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             lastHbMs = hbNow;
             g.snap = g.engine->GetSnapshot();
+            SyncZoomContext();
             static int lastConn = -1, lastWorld = -1;
             const int conn = g.snap.connected ? 1 : 0;
             if (conn != lastConn) {
