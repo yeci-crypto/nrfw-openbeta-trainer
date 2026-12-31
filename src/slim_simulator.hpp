@@ -24,7 +24,7 @@ void RequestSimulatorGameSync();
 
 // Opens (or focuses) the simulator window. Returns false if the embedded
 // assets / WebView2 runtime are unavailable (a message box explains why).
-bool OpenSimulatorWindow(HINSTANCE instance, HWND owner);
+bool OpenSimulatorWindow(HINSTANCE instance, HWND owner, HWND fallbackForeground = nullptr);
 
 // Optional idle prewarm: extracts the embedded page/loader and starts the
 // WebView2 environment in advance so the first open is fast. Call on the UI

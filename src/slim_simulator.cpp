@@ -81,6 +81,7 @@ HFONT g_simTitleFont = nullptr;
 bool g_closeHover = false;
 bool g_closeTracking = false;
 HWND g_simPrevForeground = nullptr;
+bool g_simRestoring = false;
 HINSTANCE g_instance = nullptr;
 bool g_ctrlCreating = false;
 constexpr UINT kSimMsgReload = WM_APP + 7;
@@ -490,7 +491,10 @@ void EnsureSimTitleFont(HWND hwnd) {
 void RestoreSimulatorForeground() {
     const HWND prev = g_simPrevForeground;
     g_simPrevForeground = nullptr;
-    if (!prev || !IsWindow(prev)) return;
+    if (!prev || !IsWindow(prev)) {
+        diag::Log(L"SIM", L"focus restore skipped: no previous foreground");
+        return;
+    }
     if (GetForegroundWindow() == prev) return;
     if (IsIconic(prev)) ShowWindow(prev, SW_RESTORE);
     const HWND fg = GetForegroundWindow();
@@ -501,6 +505,7 @@ void RestoreSimulatorForeground() {
                     AttachThreadInput(curThread, fgThread, TRUE) != FALSE;
     const bool a2 = prevThread != 0 && prevThread != curThread && prevThread != fgThread &&
                     AttachThreadInput(curThread, prevThread, TRUE) != FALSE;
+    g_simRestoring = true;
     BringWindowToTop(prev);
     SetForegroundWindow(prev);
     if (GetForegroundWindow() != prev) {
@@ -512,6 +517,7 @@ void RestoreSimulatorForeground() {
     }
     if (a2) AttachThreadInput(curThread, prevThread, FALSE);
     if (a1) AttachThreadInput(curThread, fgThread, FALSE);
+    g_simRestoring = false;
     diag::Log(L"SIM", L"focus restore prev=%p fg=%p ok=%d", prev, GetForegroundWindow(),
               GetForegroundWindow() == prev ? 1 : 0);
 }
@@ -924,7 +930,7 @@ LRESULT CALLBACK SimWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         break;
     }
     case WM_ACTIVATE: {
-        if (LOWORD(wp) == WA_INACTIVE) {
+        if (LOWORD(wp) == WA_INACTIVE && !g_simRestoring) {
             const HWND next = reinterpret_cast<HWND>(lp);
             if (next && next != hwnd && IsWindow(next)) {
                 DWORD pid = 0;
@@ -935,13 +941,16 @@ LRESULT CALLBACK SimWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_CLOSE:
+        // Hand focus back while the simulator is still the active foreground
+        // window (our process holds foreground rights); hiding/destroying first
+        // triggers WM_ACTIVATE(WA_INACTIVE) and can lose the foreground lock.
+        RestoreSimulatorForeground();
         // Keep the window and its loaded WebView2 page alive but hidden: the next
         // open only shows the window (instant) instead of re-creating the
         // controller and re-parsing the ~4 MB simulator page.
         ShowWindow(hwnd, SW_HIDE);
         g_closeHover = false;
         g_closeTracking = false;
-        RestoreSimulatorForeground();
         diag::Log(L"SIM", L"window hidden for reuse");
         return 0;
     case kSimMsgReload:
@@ -1090,23 +1099,26 @@ bool ComputeSimBounds(HWND owner, int& x, int& y, int& w, int& h, RECT& mapRect,
     return true;
 }
 
-void CapturePrevForegroundExcluding() {
+void CapturePrevForegroundExcluding(HWND fallback = nullptr) {
     g_simPrevForeground = nullptr;
+    auto external = [](HWND h) {
+        if (!h || !IsWindow(h)) return false;
+        DWORD pid = 0;
+        GetWindowThreadProcessId(h, &pid);
+        return pid != GetCurrentProcessId();
+    };
     const HWND fg = GetForegroundWindow();
-    if (fg && IsWindow(fg)) {
-        DWORD fgPid = 0;
-        GetWindowThreadProcessId(fg, &fgPid);
-        if (fgPid != GetCurrentProcessId()) g_simPrevForeground = fg;
-    }
+    if (external(fg)) g_simPrevForeground = fg;
+    else if (external(fallback)) g_simPrevForeground = fallback;
 }
 
-bool CreateSimulatorWindowInternal(HINSTANCE instance, HWND owner, bool show) {
+bool CreateSimulatorWindowInternal(HINSTANCE instance, HWND owner, bool show, HWND fallbackForeground = nullptr) {
     if (!EnsureWindowClass(instance)) return false;
     if (g_simHwnd && IsWindow(g_simHwnd)) return true;
     int x = 0, y = 0, w = 0, h = 0;
     RECT mapRect{}, work{};
     ComputeSimBounds(owner, x, y, w, h, mapRect, work);
-    if (show) CapturePrevForegroundExcluding();
+    if (show) CapturePrevForegroundExcluding(fallbackForeground);
     g_simHwnd = CreateWindowExW(WS_EX_APPWINDOW, kSimWindowClass, kSimWindowTitle,
                                 WS_POPUP, x, y, w, h, owner, nullptr, instance, nullptr);
     if (!g_simHwnd) {
@@ -1136,7 +1148,7 @@ void EnsurePrewarmWindow() {
     CreateSimulatorWindowInternal(g_instance, nullptr, false);
 }
 
-bool OpenSimulatorWindow(HINSTANCE instance, HWND owner) {
+bool OpenSimulatorWindow(HINSTANCE instance, HWND owner, HWND fallbackForeground) {
     if (!instance) instance = GetModuleHandleW(nullptr);
     g_instance = instance;
     if (g_simHwnd && IsWindow(g_simHwnd)) {
@@ -1151,7 +1163,7 @@ bool OpenSimulatorWindow(HINSTANCE instance, HWND owner) {
         int x = 0, y = 0, w = 0, h = 0;
         RECT mapRect{}, work{};
         ComputeSimBounds(owner, x, y, w, h, mapRect, work);
-        CapturePrevForegroundExcluding();
+        CapturePrevForegroundExcluding(fallbackForeground);
         SetWindowPos(g_simHwnd, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
         if (IsIconic(g_simHwnd)) ShowWindow(g_simHwnd, SW_RESTORE);
         ShowWindow(g_simHwnd, SW_SHOW);
@@ -1185,7 +1197,7 @@ bool OpenSimulatorWindow(HINSTANCE instance, HWND owner) {
         MessageBoxW(owner, L"无法注册恶意不息配装模拟器窗口。", kSimWindowTitle, MB_ICONERROR | MB_OK);
         return false;
     }
-    if (!CreateSimulatorWindowInternal(instance, owner, true)) {
+    if (!CreateSimulatorWindowInternal(instance, owner, true, fallbackForeground)) {
         MessageBoxW(owner, L"无法创建恶意不息配装模拟器窗口。", kSimWindowTitle, MB_ICONERROR | MB_OK);
         return false;
     }
