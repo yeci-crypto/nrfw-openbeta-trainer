@@ -551,10 +551,12 @@ struct OverlayReader {
     }
 
     // Unique portal-activation chest (one per scene). Identified purely by the
-    // Quantum ECS component/field signature observed in the live Open Beta build:
+    // Quantum ECS component signature observed in the live Open Beta build:
     // Container + LootContainer + Interactable + RespawnableEntity +
-    // LocalTransform, plus ContainerComponent.+0x0C != 0. Coordinates come from
-    // TransformComponent's FPVector (FP / 65536 = meters). A chest whose
+    // LocalTransform. Coordinates come from TransformComponent's FPVector
+    // (FP / 65536 = meters). ContainerComponent.+0x0C is NOT part of the
+    // signature: it is 0 while the chest is still unopened and becomes 0x100
+    // once opened, so requiring it != 0 hid every unopened chest. A chest whose
     // LootContainerComponent bytes are all zero has already been looted and is
     // still reported with looted=true so the minimap draws a hollow outline.
     // Read-only: no writes to the game process.
@@ -645,15 +647,10 @@ struct OverlayReader {
 
         std::vector<uint8_t> mContainer(cap, 0), mLoot(cap, 0), mInteract(cap, 0),
                               mRespawn(cap, 0), mLocalTransform(cap, 0),
-                              containerFlag(cap, 0), lootNonEmpty(cap, 0), hasTransform(cap, 0);
+                              lootNonEmpty(cap, 0), hasTransform(cap, 0);
         std::vector<float> chestX(cap, 0.0f), chestZ(cap, 0.0f);
 
-        scan(cidContainer, [&](int32_t ei, const uint8_t* p, int32_t stride) {
-            mContainer[ei] = 1;
-            int32_t flag = 0;
-            if (stride >= 16) std::memcpy(&flag, p + 12, 4);
-            if (flag != 0) containerFlag[ei] = 1;
-        });
+        scan(cidContainer, [&](int32_t ei, const uint8_t*, int32_t) { mContainer[ei] = 1; });
         scan(cidInteract,      [&](int32_t ei, const uint8_t*, int32_t) { mInteract[ei] = 1; });
         scan(cidRespawn,       [&](int32_t ei, const uint8_t*, int32_t) { mRespawn[ei] = 1; });
         scan(cidLocalTransform,[&](int32_t ei, const uint8_t*, int32_t) { mLocalTransform[ei] = 1; });
@@ -677,7 +674,7 @@ struct OverlayReader {
 
         for (int32_t ei = 0; ei < cap; ++ei) {
             if (!mContainer[ei] || !mLoot[ei] || !mInteract[ei] || !mRespawn[ei] ||
-                !containerFlag[ei] || !mLocalTransform[ei] || !hasTransform[ei]) continue;
+                !mLocalTransform[ei] || !hasTransform[ei]) continue;
             MapMarkerSnapshot mk{};
             mk.kind = MapMarkerKind::Chest;
             mk.x = chestX[ei];
