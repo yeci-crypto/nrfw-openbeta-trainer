@@ -4622,6 +4622,85 @@ struct TrainerCommand {
     ShortcutAction shortcutAction = ShortcutAction::Open;
 };
 
+#ifdef NRFW_SLIM_BUILD
+// Persistent gather-drop baseline cache. The gather multiplier rescales live
+// Quantum LootProvider.Amount values in place. If the trainer is killed or
+// crashes before restoring them, the next session would otherwise read the
+// already-scaled values as the "original" and multiply them again (3x -> 9x ->
+// 27x -> ... clamped to 99). We remember the pristine min/max per game PID and
+// target address so a restarted trainer restores the true baseline instead of
+// compounding. Cleared on normal detach and whenever a scene/frame reload makes
+// the cached targets stale.
+struct GatherBaselineEntry {
+    uint64_t addr;
+    int32_t minVal;
+    int32_t maxVal;
+};
+struct GatherBaselineHeader {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t pid;
+    uint32_t count;
+};
+constexpr uint32_t kGatherBaselineMagic = 0x4742534Cu; // "LSBG"
+constexpr uint32_t kGatherBaselineVersion = 1u;
+
+std::wstring GatherBaselineFilePath() {
+    wchar_t buf[MAX_PATH] = {};
+    const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return {};
+    std::wstring dir(buf, n);
+    dir += L"\\NRFWOpenBetaTrainer";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    return dir + L"\\gather_baseline.bin";
+}
+
+bool LoadGatherBaseline(uint32_t pid, std::unordered_map<uintptr_t, std::pair<int32_t, int32_t>>& out) {
+    out.clear();
+    if (pid == 0) return false;
+    const std::wstring path = GatherBaselineFilePath();
+    if (path.empty()) return false;
+    FILE* f = _wfopen(path.c_str(), L"rb");
+    if (!f) return false;
+    GatherBaselineHeader hdr{};
+    bool ok = std::fread(&hdr, sizeof(hdr), 1, f) == 1 && hdr.magic == kGatherBaselineMagic &&
+              hdr.version == kGatherBaselineVersion && hdr.pid == pid && hdr.count > 0 && hdr.count <= 4096;
+    if (ok) {
+        out.reserve(hdr.count);
+        for (uint32_t i = 0; i < hdr.count; ++i) {
+            GatherBaselineEntry e{};
+            if (std::fread(&e, sizeof(e), 1, f) != 1) { ok = false; break; }
+            if (e.minVal < 1 || e.maxVal < e.minVal || e.maxVal > 999) continue;
+            out[static_cast<uintptr_t>(e.addr)] = {e.minVal, e.maxVal};
+        }
+    }
+    std::fclose(f);
+    if (!ok) out.clear();
+    return ok;
+}
+
+void SaveGatherBaseline(uint32_t pid, const std::vector<GatherBaselineEntry>& entries) {
+    if (pid == 0 || entries.empty()) return;
+    const std::wstring path = GatherBaselineFilePath();
+    if (path.empty()) return;
+    const std::wstring tmp = path + L".tmp";
+    FILE* f = _wfopen(tmp.c_str(), L"wb");
+    if (!f) return;
+    GatherBaselineHeader hdr{kGatherBaselineMagic, kGatherBaselineVersion, pid,
+                             static_cast<uint32_t>(std::min<size_t>(entries.size(), 4096))};
+    bool ok = std::fwrite(&hdr, sizeof(hdr), 1, f) == 1;
+    if (ok) ok = std::fwrite(entries.data(), sizeof(GatherBaselineEntry), hdr.count, f) == hdr.count;
+    std::fclose(f);
+    if (ok) MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    else DeleteFileW(tmp.c_str());
+}
+
+void ClearGatherBaseline() {
+    const std::wstring path = GatherBaselineFilePath();
+    if (!path.empty()) DeleteFileW(path.c_str());
+}
+#endif
+
 struct TrainerEngine::Impl {
     mutable SRWLOCK snapshotLock = SRWLOCK_INIT;
     mutable CONDITION_VARIABLE snapshotCv = CONDITION_VARIABLE_INIT;
@@ -12970,6 +13049,10 @@ struct TrainerEngine::Impl {
         found.reserve(1024);
         std::unordered_set<uintptr_t> seenAmtAddrs;
         seenAmtAddrs.reserve(1024);
+#ifdef NRFW_SLIM_BUILD
+        std::unordered_map<uintptr_t, std::pair<int32_t, int32_t>> savedBaseline;
+        LoadGatherBaseline(proc.Pid(), savedBaseline);
+#endif
         std::vector<uintptr_t> entries, weightLoots;
 
         for (uintptr_t lsObj : lootSourceObjs) {
@@ -13025,7 +13108,22 @@ struct TrainerEngine::Impl {
                     IntPair amt{};
                     if (proc.Read<IntPair>(amtAddr, amt) &&
                         amt.minVal >= 1 && amt.maxVal >= amt.minVal && amt.maxVal <= 999) {
-                        found.push_back({amtAddr, amt.minVal, amt.maxVal, amt.minVal, amt.maxVal});
+                        int32_t origMin = amt.minVal;
+                        int32_t origMax = amt.maxVal;
+#ifdef NRFW_SLIM_BUILD
+                        // Prefer the pristine baseline saved for this game PID when the
+                        // current value looks like a scaled version of it (base <= current <= 99).
+                        const auto itBase = savedBaseline.find(amtAddr);
+                        if (itBase != savedBaseline.end()) {
+                            const int32_t bMin = itBase->second.first;
+                            const int32_t bMax = itBase->second.second;
+                            if (bMin <= amt.minVal && bMax <= amt.maxVal && amt.minVal <= 99 && amt.maxVal <= 99) {
+                                origMin = bMin;
+                                origMax = bMax;
+                            }
+                        }
+#endif
+                        found.push_back({amtAddr, origMin, origMax, amt.minVal, amt.maxVal});
                     }
                 }
             }
@@ -13036,6 +13134,16 @@ struct TrainerEngine::Impl {
         }
         gatherLootTargets = std::move(found);
         gatherLootTargetsResolved = true;
+#ifdef NRFW_SLIM_BUILD
+        {
+            std::vector<GatherBaselineEntry> entries;
+            entries.reserve(gatherLootTargets.size());
+            for (const auto& t : gatherLootTargets) {
+                entries.push_back({static_cast<uint64_t>(t.amountAddr), t.origMin, t.origMax});
+            }
+            SaveGatherBaseline(proc.Pid(), entries);
+        }
+#endif
         AppendDiag("GATHER", "INFO",
                    L"GatherLootTargets resolved: " + std::to_wstring(gatherLootTargets.size()) +
                    L" stackable providers across " + std::to_wstring(lootSourceObjs.size()) + L" resource LootSources");
@@ -13088,6 +13196,9 @@ struct TrainerEngine::Impl {
                 gatherLootTargets.clear();
                 gatherLootTargetsResolved = false;
                 gatherLootAppliedMult = 1;
+#ifdef NRFW_SLIM_BUILD
+                ClearGatherBaseline();
+#endif
                 return;
             }
             currentVals[i] = cur;
