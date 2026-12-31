@@ -38,7 +38,8 @@ using SharedMapMarkerList = std::shared_ptr<const std::vector<MapMarkerSnapshot>
 // Shape, fill and color are fixed by the canonical encoding in slim_radar.hpp:
 // shape = category, fill = state, color = semantic domain.
 struct RadarMarkerStyle {
-    float rangeMeters = 120.0f; // radar disc radius in meters (zoom presets)
+    float rangeMeters = 120.0f; // surface radar disc radius in meters (zoom presets)
+    int zoomLevel = 2;          // zoom preset index; interior maps derive their range from it
     bool showShortcuts = true;
     bool showVendor = true;
     bool showNpc = true;

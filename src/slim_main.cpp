@@ -412,13 +412,26 @@ std::wstring CompassText(float dx, float dz) {
     return std::wstring(ew) + ns;
 }
 
+// Active radar range in meters: surface presets are absolute, while interior
+// and cave maps use the same zoom step relative to the map extent.
+float CurrentRangeMeters() {
+    const int idx = std::clamp(g.cfg.zoom, 0, slim::kMapRangeCount - 1);
+    if (g.snap.inWorld && g.snap.heroPosValid &&
+        std::isfinite(g.snap.heroPosX) && std::isfinite(g.snap.heroPosZ)) {
+        if (const slim::InteriorMapInfo* interior = slim::FindInteriorMap(g.snap.heroPosX, g.snap.heroPosZ)) {
+            return slim::InteriorRangeMeters(interior->sizeX, idx);
+        }
+    }
+    return slim::kMapRangeLevels[idx];
+}
+
 // Rebuilds the nearby-shortcut rows; returns true when the row count changed
 // (which changes the adaptive map height and therefore the window height).
 bool RebuildRadarRows() {
     const size_t oldCount = g.rows.size();
     g.rows.clear();
     if (g.snap.shortcuts) {
-        const float range = slim::kMapRangeLevels[std::clamp(g.cfg.zoom, 0, slim::kMapRangeCount - 1)];
+        const float range = CurrentRangeMeters();
         std::vector<const ShortcutSnapshot*> picked;
         for (const auto& sc : *g.snap.shortcuts) {
             if (sc.distance <= range) picked.push_back(&sc);
@@ -805,6 +818,7 @@ void DrawGearIcon(HDC dc, int cx, int cy, COLORREF col) {
 RadarMarkerStyle CurrentMarkerStyle() {
     RadarMarkerStyle st{};
     st.rangeMeters = slim::kMapRangeLevels[std::clamp(g.cfg.zoom, 0, slim::kMapRangeCount - 1)];
+    st.zoomLevel = std::clamp(g.cfg.zoom, 0, slim::kMapRangeCount - 1);
     st.showShortcuts = g.cfg.mmShortcuts;
     st.showVendor = g.cfg.mmVendor;
     st.showNpc = g.cfg.mmNpc;
@@ -1173,8 +1187,7 @@ void DrawListPanel(HDC dc, const RECT& panel) {
         else if (!g.snap.shortcuts) msg = L"雷达初始化中…";
         else {
             wchar_t buf[48]{};
-            swprintf(buf, 48, L"%.0f 米内没有捷径",
-                     static_cast<double>(slim::kMapRangeLevels[std::clamp(g.cfg.zoom, 0, slim::kMapRangeCount - 1)]));
+            swprintf(buf, 48, L"%.0f 米内没有捷径", static_cast<double>(CurrentRangeMeters()));
             msg = buf;
         }
         DrawTextShadowed(dc, msg, panel, g.fSmall, kCtlLabel, DT_CENTER);

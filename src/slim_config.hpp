@@ -15,6 +15,20 @@ inline constexpr size_t kLevelCount = 5;
 inline constexpr float kMapRangeLevels[] = {30.0f, 60.0f, 120.0f, 180.0f, 240.0f};
 inline constexpr int kMapRangeCount = static_cast<int>(sizeof(kMapRangeLevels) / sizeof(kMapRangeLevels[0]));
 inline constexpr int kDefaultMapRangeIndex = 2; // 120 m
+// Interior / cave maps are self-contained rooms (24-209 m across), so absolute
+// surface ranges would shrink a 40 m house to a dot. Inside an interior map the
+// same five zoom steps are applied relative to the map size instead:
+//   disc radius (m) = mapSize * kInteriorZoomFactors[step]
+// At the default step (0.42) the room fills most of the disc; the widest step
+// (0.85) shows the whole map with a small margin.
+inline constexpr float kInteriorZoomFactors[] = {0.22f, 0.30f, 0.42f, 0.60f, 0.85f};
+inline constexpr int kInteriorZoomCount = static_cast<int>(sizeof(kInteriorZoomFactors) / sizeof(kInteriorZoomFactors[0]));
+inline constexpr float InteriorRangeMeters(float mapSize, int zoomIndex) noexcept {
+    const int i = zoomIndex < 0 ? 0 : (zoomIndex >= kInteriorZoomCount ? kInteriorZoomCount - 1 : zoomIndex);
+    const float size = mapSize > 1.0f ? mapSize : 1.0f;
+    const float r = size * kInteriorZoomFactors[i];
+    return r < 4.0f ? 4.0f : r;
+}
 inline constexpr float kMaxParryMultiplier = 5.0f;
 inline constexpr float kMinParryMultiplier = 1.0f;
 

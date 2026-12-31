@@ -12,6 +12,7 @@
 #include "asset_loader.hpp"
 #include "asset_manifest.hpp"
 #include "finley_catalog.hpp"
+#include "slim_config.hpp"
 #include "slim_interior_maps.hpp"
 #include "theme.hpp"
 #include "trainer_api.hpp"
@@ -179,6 +180,11 @@ public:
         // Black Trench; otherwise the Isola Sacra surface map.
         const InteriorMapInfo* interior = poseValid_ ? FindInteriorMap(poseX_, poseZ_) : nullptr;
         const bool trench = !interior && poseValid_ && nrfw::InBlackTrench(poseX_, poseZ_);
+        // Surface maps use the absolute meter preset; interior/cave maps zoom
+        // relative to their own extent so a 40 m room is usable at every step.
+        const float rangeMeters = interior
+            ? InteriorRangeMeters(interior->sizeX, style.zoomLevel)
+            : style.rangeMeters;
         float u = 0, v = 0;
         const trainer::DecodedSprite* terrain = nullptr;
         HBITMAP mapBitmap = nullptr;
@@ -220,7 +226,7 @@ public:
 
         bool mapped = false;
         if (showBackdrop && terrain) {
-            const float pxPerMeter = static_cast<float>(radius) / style.rangeMeters;
+            const float pxPerMeter = static_cast<float>(radius) / rangeMeters;
             mapped = PaintTerrain(*terrain, cx - rect.left, cy - rect.top, radius,
                                   u, v, pxPerMeter, trench);
             if (!mapped) {
@@ -228,7 +234,7 @@ public:
                 EnsureBg(dc, w, h, dpi);
             }
         } else if (showBackdrop && mapBitmap) {
-            const float pxPerMeter = static_cast<float>(radius) / style.rangeMeters;
+            const float pxPerMeter = static_cast<float>(radius) / rangeMeters;
             // Interior/cave maps are smaller than the 120 m radar disc and carry a
             // pure-black surround; paint the disc black so the texture's square
             // edge blends into the background instead of showing a dark box.
@@ -289,7 +295,7 @@ public:
         }
 
 
-        const float pxPerMeter = static_cast<float>(radius) / style.rangeMeters;
+        const float pxPerMeter = static_cast<float>(radius) / rangeMeters;
 
         // Quest / bounty areas: approximate translucent circle (1/2-tone hatch plus a thin
         // outline), clipped to the minimap disc. Radius comes from the game's marker data;
@@ -300,7 +306,7 @@ public:
                 const float dx = mk.x - poseX_, dz = mk.z - poseZ_;
                 if (!std::isfinite(dx) || !std::isfinite(dz)) continue;
                 const float areaR = std::isfinite(mk.radius) && mk.radius > 0.0f ? mk.radius : 15.0f;
-                if (std::hypot(dx, dz) - areaR > style.rangeMeters) continue;
+                if (std::hypot(dx, dz) - areaR > rangeMeters) continue;
                 const int px = cx + std::lround(dx * pxPerMeter);
                 const int py = cy - std::lround(dz * pxPerMeter);
                 const int pr = std::max(S(3), static_cast<int>(std::lround(areaR * pxPerMeter)));
@@ -330,7 +336,7 @@ public:
                 const float dx = mk.x - poseX_, dz = mk.z - poseZ_;
                 if (!std::isfinite(dx) || !std::isfinite(dz)) continue;
                 const float horiz = std::hypot(dx, dz);
-                if (horiz > style.rangeMeters) continue;
+                if (horiz > rangeMeters) continue;
                 const int px = cx + std::lround(dx * pxPerMeter);
                 const int py = cy - std::lround(dz * pxPerMeter);
                 if ((px - cx) * (px - cx) + (py - cy) * (py - cy) >= radius * radius) continue;
@@ -354,7 +360,7 @@ public:
         // High-contrast shortcut markers.
         if (style.showShortcuts && snap.inWorld && snap.shortcuts && poseValid_) {
             for (const auto& sc : *snap.shortcuts) {
-                if (!std::isfinite(sc.distance) || sc.distance > style.rangeMeters) continue;
+                if (!std::isfinite(sc.distance) || sc.distance > rangeMeters) continue;
                 const bool absolute = (sc.x != 0.0f || sc.z != 0.0f);
                 const float dx = absolute ? sc.x - poseX_ : sc.dx;
                 const float dz = absolute ? sc.z - poseZ_ : sc.dz;
@@ -385,7 +391,7 @@ public:
                 const float dx = fn.x - poseX_, dz = fn.z - poseZ_;
                 if (std::isfinite(dx) && std::isfinite(dz)) {
                     const float horiz = std::hypot(dx, dz);
-                    if (horiz <= style.rangeMeters) {
+                    if (horiz <= rangeMeters) {
                         const int px = cx + std::lround(dx * pxPerMeter);
                         const int py = cy - std::lround(dz * pxPerMeter);
                         if ((px - cx) * (px - cx) + (py - cy) * (py - cy) < radius * radius) {
