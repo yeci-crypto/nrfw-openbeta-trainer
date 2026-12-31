@@ -215,6 +215,7 @@ struct App {
 
 App g;
 HHOOK g_mouseHook = nullptr;
+bool g_hookLeftDown = false;
 
 int S(int v) { return MulDiv(v, static_cast<int>(g.dpi), 96); }
 RECT Sc(int l, int t, int r, int b) { return RECT{S(l), S(t), S(r), S(b)}; }
@@ -1563,6 +1564,8 @@ void SyncMenuVisibility() {
                     g.snap.slim.loadingScreen ? 1 : 0, g.snap.inWorld ? 1 : 0,
                     hide ? L"hidden" : L"shown");
     if (hide) {
+        g_hookLeftDown = false;
+        g.dragging = false;
         g.mouseInside = false;
         g.cursorX = g.cursorY = -1;
         g.hoverId = H_NONE;
@@ -1584,46 +1587,45 @@ void SyncMenuVisibility() {
 }
 
 // Low-level mouse hook: while the cursor is over a clickable pixel of the
-// minimap overlay, the physical left-button events are swallowed before they
-// reach other applications (the game polls/reads mouse input at OS level and
-// would otherwise trigger an attack even though the overlay was clicked), then
-// re-posted to our own window so hover/click/drag keep working.
+// minimap overlay, physical left-button down/up are swallowed before they
+// reach other applications (the game reads mouse input at OS level and would
+// otherwise trigger an attack even though the overlay was clicked), then
+// re-posted to our own window. Mouse moves are never swallowed, so the cursor
+// moves and hover behave normally.
 LRESULT CALLBACK LowLevelMouseProc(int nCode, WPARAM wp, LPARAM lp) {
-    if (nCode == HC_ACTION && g.hwnd) {
-        const bool isMove = wp == WM_MOUSEMOVE;
-        const bool isDown = wp == WM_LBUTTONDOWN;
-        const bool isUp = wp == WM_LBUTTONUP;
-        if (isMove || isDown || isUp) {
-            const auto* ms = reinterpret_cast<const MSLLHOOKSTRUCT*>(lp);
-            bool intercept = false;
-            if (g.dragging && (isMove || isUp)) {
-                intercept = true;
-            } else if (!g.menuHidden && IsWindowVisible(g.hwnd)) {
+    if (nCode == HC_ACTION && g.hwnd && (wp == WM_LBUTTONDOWN || wp == WM_LBUTTONUP)) {
+        const auto* ms = reinterpret_cast<const MSLLHOOKSTRUCT*>(lp);
+        bool intercept = false;
+        if (wp == WM_LBUTTONDOWN) {
+            if (!g.menuHidden && IsWindowVisible(g.hwnd)) {
                 intercept = WindowFromPoint(ms->pt) == g.hwnd;
             }
-            if (intercept) {
-                POINT c = ms->pt;
-                ScreenToClient(g.hwnd, &c);
-                const LPARAM clp = MAKELPARAM(c.x, c.y);
-                if (isDown) {
-                    // Also take foreground for the click duration (AttachThreadInput
-                    // unlocks SetForegroundWindow from the hook thread).
-                    const HWND fg = GetForegroundWindow();
-                    const DWORD fgThread = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
-                    const DWORD curThread = GetCurrentThreadId();
-                    const bool attached = fgThread != 0 && fgThread != curThread &&
-                                          AttachThreadInput(curThread, fgThread, TRUE) != FALSE;
-                    BringWindowToTop(g.hwnd);
-                    SetForegroundWindow(g.hwnd);
-                    if (attached) AttachThreadInput(curThread, fgThread, FALSE);
-                }
-                PostMessageW(g.hwnd, static_cast<UINT>(wp), isDown ? MK_LBUTTON : 0, clp);
-                return 1; // swallow physical event so the game never sees it
-            }
-            if (isMove && (g.mouseInside || g.hoverId != H_NONE)) {
-                PostMessageW(g.hwnd, WM_MOUSELEAVE, 0, 0);
-            }
+        } else if (g_hookLeftDown || g.dragging) {
+            intercept = true; // always deliver the matching release to us
         }
+        if (intercept) {
+            POINT c = ms->pt;
+            ScreenToClient(g.hwnd, &c);
+            const LPARAM clp = MAKELPARAM(c.x, c.y);
+            if (wp == WM_LBUTTONDOWN) {
+                g_hookLeftDown = true;
+                // Also take foreground for the click duration (AttachThreadInput
+                // unlocks SetForegroundWindow from the hook thread).
+                const HWND fg = GetForegroundWindow();
+                const DWORD fgThread = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
+                const DWORD curThread = GetCurrentThreadId();
+                const bool attached = fgThread != 0 && fgThread != curThread &&
+                                      AttachThreadInput(curThread, fgThread, TRUE) != FALSE;
+                BringWindowToTop(g.hwnd);
+                SetForegroundWindow(g.hwnd);
+                if (attached) AttachThreadInput(curThread, fgThread, FALSE);
+            } else {
+                g_hookLeftDown = false;
+            }
+            PostMessageW(g.hwnd, static_cast<UINT>(wp), wp == WM_LBUTTONDOWN ? MK_LBUTTON : 0, clp);
+            return 1; // swallow physical event so the game never sees it
+        }
+        if (wp == WM_LBUTTONUP) g_hookLeftDown = false;
     }
     return CallNextHookEx(g_mouseHook, nCode, wp, lp);
 }
