@@ -30,7 +30,7 @@ namespace nrfw::slim {
 namespace {
 
 constexpr wchar_t kSimWindowClass[] = L"NrfwSlimSimulator";
-constexpr wchar_t kSimWindowTitle[] = L"配装模拟器";
+constexpr wchar_t kSimWindowTitle[] = L"恶意不息配装模拟器";
 constexpr int kSimWindowWidth = 1600; // preferred/max width in pixels; height = full work area
 constexpr int kSimWindowGap = 8;      // gap kept from the minimap window's edge
 constexpr int kResSimulatorHtml = 202;
@@ -70,6 +70,8 @@ bool g_envCreating = false;
 bool g_comInitialized = false;
 std::function<std::string()> g_syncProvider;
 std::atomic<bool> g_onlineCheckStarted{false};
+std::atomic<bool> g_onlineStop{false};
+HANDLE g_onlineThread = nullptr;
 
 void StartEnvironment();
 
@@ -392,6 +394,7 @@ DWORD WINAPI OnlineRefreshThreadProc(LPVOID param) {
     }
     const wchar_t* urls[] = { kSimOnlineUrlPages, kSimOnlineUrlRaw };
     for (const wchar_t* url : urls) {
+        if (g_onlineStop.load()) return 0;
         SimHttpGetResult res;
         if (!HttpGetSimulatorPage(url, etag, res)) {
             diag::Log(L"SIM", L"online check failed (network): %ls", url);
@@ -409,6 +412,7 @@ DWORD WINAPI OnlineRefreshThreadProc(LPVOID param) {
             diag::Log(L"SIM", L"online page rejected (invalid HTML %zu bytes)", res.body.size());
             continue;
         }
+        if (g_onlineStop.load()) return 0;
         const bool same = hasCached && res.body == cachedRaw;
         if (!same) {
             if (!WriteWholeFileAtomic(OnlineRawPath(), res.body)) {
@@ -434,11 +438,14 @@ DWORD WINAPI OnlineRefreshThreadProc(LPVOID param) {
 void StartOnlineRefresh(HINSTANCE instance) {
     bool expected = false;
     if (!g_onlineCheckStarted.compare_exchange_strong(expected, true)) return;
-    if (g_htmlDir.empty() || g_htmlPath.empty()) return;
-    HANDLE thread = CreateThread(nullptr, 0, OnlineRefreshThreadProc, instance, 0, nullptr);
-    if (thread) {
-        CloseHandle(thread);
-    } else {
+    if (g_htmlDir.empty() || g_htmlPath.empty()) {
+        g_onlineCheckStarted.store(false);
+        return;
+    }
+    g_onlineStop.store(false);
+    g_onlineThread = CreateThread(nullptr, 0, OnlineRefreshThreadProc, instance, 0, nullptr);
+    if (!g_onlineThread) {
+        g_onlineCheckStarted.store(false);
         diag::Log(L"SIM", L"online check thread failed err=%lu", GetLastError());
     }
 }
@@ -664,7 +671,7 @@ public:
             diag::Log(L"SIM", L"environment failed hr=0x%08lX", static_cast<unsigned long>(hr));
             if (g_simHwnd && IsWindow(g_simHwnd)) {
                 MessageBoxW(g_simHwnd,
-                            L"无法启动内置配装模拟器：需要 Microsoft Edge WebView2 运行时。\n"
+                            L"无法启动恶意不息配装模拟器：需要 Microsoft Edge WebView2 运行时。\n"
                             L"Windows 11 通常已自带；如缺失请安装 WebView2 Runtime 后重试。",
                             kSimWindowTitle, MB_ICONERROR | MB_OK);
                 DestroyWindow(g_simHwnd);
@@ -696,7 +703,7 @@ void StartEnvironment() {
         diag::Log(L"SIM", L"create environment failed hr=0x%08lX", static_cast<unsigned long>(hr));
         if (g_simHwnd && IsWindow(g_simHwnd)) {
             MessageBoxW(g_simHwnd,
-                        L"无法启动内置配装模拟器：需要 Microsoft Edge WebView2 运行时。\n"
+                        L"无法启动恶意不息配装模拟器：需要 Microsoft Edge WebView2 运行时。\n"
                         L"Windows 11 通常已自带；如缺失请安装 WebView2 Runtime 后重试。",
                         kSimWindowTitle, MB_ICONERROR | MB_OK);
             DestroyWindow(g_simHwnd);
@@ -738,20 +745,27 @@ bool EnsureWindowClass(HINSTANCE instance) {
     return true;
 }
 
+bool FileMatchesResource(HINSTANCE instance, int resId, const std::wstring& path) {
+    std::string expected;
+    if (!ReadResourceBytes(instance, resId, expected)) return false;
+    std::string actual;
+    return ReadWholeFile(path, actual) && actual == expected;
+}
+
 bool EnsureLoader(HINSTANCE instance, std::wstring& error) {
     if (g_createEnv) return true;
     const std::wstring path = DataDir() + L"\\WebView2Loader.dll";
-    // Reuse an already extracted loader first: overwriting a DLL that another
-    // running instance (or a scanner) has open fails with a sharing violation
-    // and used to surface as a misleading "no write permission" message.
-    g_loader = LoadLibraryW(path.c_str());
-    if (!g_loader) {
+    // Only load the extracted loader when it is byte-identical to the embedded
+    // copy; otherwise rewrite it from the resource first (prevents running a
+    // tampered/stale DLL left in %LOCALAPPDATA%). Reuse avoids sharing
+    // violations with a scanner holding the file open.
+    if (!FileMatchesResource(instance, kResWebView2Loader, path)) {
         if (!WriteResourceToFile(instance, kResWebView2Loader, path)) {
             error = L"无法写入内置 WebView2 加载器（文件可能被其他正在运行的小地图实例占用，请关闭多余实例后重试）。";
             return false;
         }
-        g_loader = LoadLibraryW(path.c_str());
     }
+    g_loader = LoadLibraryW(path.c_str());
     if (!g_loader) {
         error = L"无法加载内置 WebView2 加载器 (WebView2Loader.dll)。";
         return false;
@@ -822,7 +836,7 @@ bool OpenSimulatorWindow(HINSTANCE instance, HWND owner) {
         g_htmlPath = g_htmlDir + L"\\index.html";
         std::wstring error;
         if (!WriteSimulatorHtml(instance, g_htmlPath)) {
-            error = L"内置配装模拟器页面缺失。";
+            error = L"恶意不息配装模拟器页面缺失。";
         } else {
             EnsureLoader(instance, error);
         }
@@ -835,7 +849,7 @@ bool OpenSimulatorWindow(HINSTANCE instance, HWND owner) {
     }
     StartOnlineRefresh(instance);
     if (!EnsureWindowClass(instance)) {
-        MessageBoxW(owner, L"无法注册配装模拟器窗口。", kSimWindowTitle, MB_ICONERROR | MB_OK);
+        MessageBoxW(owner, L"无法注册恶意不息配装模拟器窗口。", kSimWindowTitle, MB_ICONERROR | MB_OK);
         return false;
     }
 
@@ -887,7 +901,7 @@ bool OpenSimulatorWindow(HINSTANCE instance, HWND owner) {
                                 x, y, w, h, owner, nullptr, instance, nullptr);
     if (!g_simHwnd) {
         diag::Log(L"SIM", L"CreateWindow failed err=%lu", GetLastError());
-        MessageBoxW(owner, L"无法创建配装模拟器窗口。", kSimWindowTitle, MB_ICONERROR | MB_OK);
+        MessageBoxW(owner, L"无法创建恶意不息配装模拟器窗口。", kSimWindowTitle, MB_ICONERROR | MB_OK);
         return false;
     }
     ShowWindow(g_simHwnd, SW_SHOW);
@@ -907,6 +921,11 @@ bool OpenSimulatorWindow(HINSTANCE instance, HWND owner) {
 }
 
 void ShutdownSimulator() {
+    g_onlineStop.store(true);
+    if (g_onlineThread) {
+        if (WaitForSingleObject(g_onlineThread, 0) == WAIT_OBJECT_0) CloseHandle(g_onlineThread);
+        g_onlineThread = nullptr;
+    }
     if (g_simHwnd && IsWindow(g_simHwnd)) {
         DestroyWindow(g_simHwnd);
     }

@@ -6,9 +6,9 @@
 // and a compact nearby-shortcut radar. Every other capability is compiled out.
 //
 // Minimal frameless overlay centred on a circular terrain minimap with no
-// rectangular backdrop. Four round rim buttons at 5/6/7/8 o'clock open the
-// minimap-marker config panel, the shortcut list, the main settings panel
-// (all downward), or close the app.
+// rectangular backdrop. Seven round rim buttons ride the circle: close (4),
+// minimap-marker config (5), shortcut list (6), settings (7, all downward),
+// built-in simulator (8), zoom in (11) and zoom out (1).
 // Switches use an orange-red accent track with a square knob; option groups use
 // flat neutral segmented cells with an accent selected cell. The window starts
 // NOT topmost; it raises itself to topmost only after the game world is entered
@@ -56,7 +56,7 @@ constexpr int TOP_H = MAP_AREA_H + MSG_STRIP_H;
 constexpr int MAP_CX = 150;
 constexpr int MAP_CY = 150;
 constexpr int MAP_RADIUS = 136;
-constexpr int RIM_BTN_R = 14;       // circular rim buttons at 5/6/7/8 o'clock
+constexpr int RIM_BTN_R = 14;       // circular rim buttons at 4/5/6/7/8/11/1 o'clock
 constexpr int RADAR_ROW_H = 21;
 constexpr int COMBAT_H = 120;
 constexpr int WORLD_H = 134;        // no radar toggle row (minimap is always visual)
@@ -158,7 +158,7 @@ struct SlimConfig {
     int zoom = slim::kDefaultMapRangeIndex; // session-only zoom index into kMapRangeLevels (never persisted)
     int posX = kNoPos;
     int posY = kNoPos;
-    // Minimap marker visibility and icon shapes (0 diamond, 1 circle, 2 square, 3 triangle).
+    // Minimap marker class visibility (shapes/colors are fixed by SlimMarkerGlyph).
     bool mmShortcuts = true;
     bool mmVendor = true;
     bool mmNpc = true;
@@ -608,10 +608,11 @@ void SyncZoomContext() {
     lastCtx = ctx;
     if (ctx < 0) return; // leaving the world: reset happens on next entry
     const int want = ctx == 0 ? slim::kDefaultMapRangeIndex : slim::kDefaultInteriorZoomIndex;
-    if (g.cfg.zoom == want) return;
     g.cfg.zoom = want;
     slim::diag::Log(L"MAP", L"zoom reset ctx=%d zoom=%d range=%.1f m", ctx, g.cfg.zoom,
                     static_cast<double>(CurrentRangeMeters()));
+    // Rebuild even when the preset index did not change: two interior maps have
+    // different extents, so the absolute range and shortcut rows still change.
     RebuildRadarRows();
     if (g.showList) ResizeToContent();
     if (g.hwnd) InvalidateRect(g.hwnd, nullptr, FALSE);
@@ -679,7 +680,7 @@ void DrawZoomIcon(HDC dc, int cx, int cy, COLORREF col, bool plus) {
 
 void DrawCloseIcon(HDC dc, int cx, int cy, COLORREF col, int radius = 0) {
     const int r = radius > 0 ? radius : S(3);
-    HPEN pen = CreatePen(PS_SOLID, std::max(1, S(1)), col);
+    HPEN pen = CreatePen(PS_SOLID, std::max(1, S(2)), col);
     HGDIOBJ op = SelectObject(dc, pen);
     MoveToEx(dc, cx - r, cy - r, nullptr);
     LineTo(dc, cx + r + 1, cy + r + 1);
@@ -693,7 +694,7 @@ void DrawCloseIcon(HDC dc, int cx, int cy, COLORREF col, int radius = 0) {
 void DrawSimulatorIcon(HDC dc, int cx, int cy, COLORREF col, int radius = 0) {
     const int r = radius > 0 ? radius : S(5);
     const int r2 = r / 2;
-    HPEN pen = CreatePen(PS_SOLID, std::max(1, S(1)), col);
+    HPEN pen = CreatePen(PS_SOLID, std::max(1, S(2)), col);
     HGDIOBJ op = SelectObject(dc, pen);
     POINT gem[5] = {
         {cx - r, cy - r2}, {cx - r2, cy - r}, {cx + r2, cy - r}, {cx + r, cy - r2}, {cx, cy + r},
@@ -726,7 +727,7 @@ void DrawCombatBlock(HDC dc, const RECT& c) {
          g.snap.inWorld && g.snap.writeAllowed && g.snap.qol.expMultiplierAvailable},
         {H_INSIGHT, L"洞察倍率", g.cfg.insight,
          g.snap.inWorld && g.snap.writeAllowed && g.snap.qol.insightMultiplierAvailable},
-        {H_GATHER,  L"采集掉落", g.cfg.gather,
+        {H_GATHER,  L"采集倍率", g.cfg.gather,
          g.snap.inWorld && g.snap.realmWriteAllowed && g.snap.qol.gatherDropAvailable},
     };
     for (int i = 0; i < 4; ++i) {

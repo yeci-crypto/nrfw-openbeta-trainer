@@ -43,7 +43,7 @@ constexpr COLORREF kSlimMarkerLocked = RGB(0xB8, 0xC6, 0xD4); // cool silver - d
 constexpr COLORREF kSlimMarkerRim    = RGB(0x0A, 0x0C, 0x10); // dark rim for separation
 constexpr COLORREF kSlimMarkerCore   = RGB(0xFF, 0xFF, 0xFF); // white core for closed diamond
 constexpr COLORREF kSlimPlayerArrow  = RGB(0xFF, 0x5A, 0x1F); // accent orange-red player arrow
-constexpr COLORREF kSlimVendorMarker = RGB(0xFF, 0xB4, 0x2E); // warm gold square - vendor
+constexpr COLORREF kSlimVendorMarker = RGB(0xFF, 0xB4, 0x2E); // warm gold circle - vendor
 constexpr COLORREF kSlimNpcMarker    = RGB(0xC7, 0xA6, 0xFF); // soft violet circle - quest giver NPC
 constexpr COLORREF kSlimQuestMarker  = RGB(0xFF, 0x4F, 0xB8); // hot magenta circle - quest target
 constexpr COLORREF kSlimAreaMarker   = RGB(0xFF, 0x7A, 0xD6); // magenta hatch/outline - quest area
@@ -238,9 +238,11 @@ public:
             // Interior/cave maps are smaller than the 120 m radar disc and carry a
             // pure-black surround; paint the disc black so the texture's square
             // edge blends into the background instead of showing a dark box.
+            const float aspectY = interior && interior->sizeX > 0.0f
+                ? interior->sizeZ / interior->sizeX : 1.0f;
             mapped = PaintTerrainBitmap(mapBitmap, mapW, mapH, mapScale, mapKey,
                                         cx - rect.left, cy - rect.top, radius,
-                                        u, v, pxPerMeter, RGB(0, 0, 0));
+                                        u, v, pxPerMeter, RGB(0, 0, 0), aspectY);
             if (!mapped) {
                 mapCached_ = false;
                 EnsureBg(dc, w, h, dpi);
@@ -479,19 +481,23 @@ private:
     bool PaintTerrainBitmap(HBITMAP mapBitmap, int mapWidth, int mapHeight, float mapScale,
                             int mapKey, int cx, int cy, int radius,
                             float u, float v, float pxPerMeter,
-                            COLORREF bgColor = kSlimMapBackdrop) {
+                            COLORREF bgColor = kSlimMapBackdrop, float aspectY = 1.0f) {
         using namespace trainer::theme;
         if (!mapBitmap || mapWidth <= 0 || mapHeight <= 0) return false;
-        const float side = pxPerMeter / mapScale;
-        const int left = cx - std::lround(u * side), top = cy - std::lround(v * side);
+        // sideX = rendered map width in px; sideY scales by the map's Z/X extent
+        // so non-square interior maps are not stretched vertically.
+        const float sideX = pxPerMeter / mapScale;
+        const float sideY = sideX * (aspectY > 0.0f ? aspectY : 1.0f);
+        const int left = cx - std::lround(u * sideX), top = cy - std::lround(v * sideY);
         if (mapCached_ && mapKey_ == mapKey && mapLeft_ == left &&
-            mapTop_ == top && std::fabs(mapSide_ - side) < 0.01f) return true;
+            mapTop_ == top && std::fabs(mapSide_ - sideX) < 0.01f &&
+            std::fabs(mapSideY_ - sideY) < 0.01f) return true;
         if (!mapSrcDc_) mapSrcDc_ = CreateCompatibleDC(bgDc_);
         if (!mapSrcDc_) return false;
 
         const int r = radius - 1;
         const RECT disc{cx - r, cy - r, cx + r + 1, cy + r + 1};
-        const float sx = side / mapWidth, sy = side / mapHeight;
+        const float sx = sideX / mapWidth, sy = sideY / mapHeight;
         const int x0 = std::max(0, static_cast<int>(std::floor((disc.left - left) / sx)));
         const int y0 = std::max(0, static_cast<int>(std::floor((disc.top - top) / sy)));
         const int x1 = std::min(mapWidth, static_cast<int>(std::ceil((disc.right - left) / sx)));
@@ -516,7 +522,8 @@ private:
         if (saved) RestoreDC(bgDc_, saved);
         mapLeft_ = left;
         mapTop_ = top;
-        mapSide_ = side;
+        mapSide_ = sideX;
+        mapSideY_ = sideY;
         mapKey_ = mapKey;
         mapCached_ = ok;
         return ok;
@@ -675,6 +682,7 @@ private:
     int mapKey_ = -1;
     int mapLeft_ = 0, mapTop_ = 0;
     float mapSide_ = 0;
+    float mapSideY_ = 0;
 
     bool poseValid_ = false;
     uint64_t poseWorld_ = 0;

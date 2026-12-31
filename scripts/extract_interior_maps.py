@@ -11,13 +11,24 @@ Pak layout (little-endian): magic "NRFSMAP1", uint32 count, then count records o
   char name[48]; float cx, cz, sizeX, sizeZ; uint32 width, height, off, len
 followed by JPEG bytes. All maps are downscaled to at most 1024 px per side.
 """
-import io, json, os, struct, sys
+import glob, io, json, os, struct, sys
 from PIL import Image
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BUNDLE = os.path.join(os.environ.get("NRFW_GAME_DIR", r"C:/Program Files (x86)/Steam/steamapps/common/NoRestForTheWicked"),
-                      "NoRestForTheWicked_Data", "StreamingAssets", "aa", "StandaloneWindows64",
-                      "static_assets_all_12bc5983aa79f8c3180da831b27847ab.bundle")
+def resolve_bundle():
+    if os.environ.get("NRFW_STATIC_BUNDLE"):
+        return os.environ["NRFW_STATIC_BUNDLE"]
+    game_dir = os.environ.get("NRFW_GAME_DIR",
+                              r"C:/Program Files (x86)/Steam/steamapps/common/NoRestForTheWicked")
+    aa_dir = os.path.join(game_dir, "NoRestForTheWicked_Data", "StreamingAssets", "aa", "StandaloneWindows64")
+    # Bundle file names embed a content hash that changes across game patches.
+    candidates = sorted(glob.glob(os.path.join(aa_dir, "static_assets_all_*.bundle")),
+                        key=os.path.getmtime, reverse=True)
+    if not candidates:
+        raise SystemExit(f"No static_assets_all_*.bundle found under {aa_dir}")
+    return candidates[0]
+
+BUNDLE = resolve_bundle()
 OUT = os.path.join(ROOT, "src", "slim_interior_maps.pak")
 MAX_SIDE = 1024
 

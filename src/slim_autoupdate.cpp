@@ -935,29 +935,47 @@ std::string WideToAnsi(const std::wstring& s) {
     return out;
 }
 
+std::wstring PreferShortPath(const std::wstring& path) {
+    wchar_t buf[MAX_PATH * 2]{};
+    const DWORD n = GetShortPathNameW(path.c_str(), buf, static_cast<DWORD>(MAX_PATH * 2));
+    return (n > 0 && n < MAX_PATH * 2) ? std::wstring(buf, n) : path;
+}
+
 bool LaunchReplacementHelper(const std::wstring& exePath, const std::wstring& downloadedPath,
                              DWORD ownerPid) {
-    const std::wstring cmdPath = JoinPath(GetTempDir(),
-        L"NRFW_Slim_Update_" + std::to_wstring(ownerPid) + L".cmd");
+    // Unique temp script name (GetTempFileNameW creates the file atomically, so
+    // a pre-existing/symlinked script at a predictable path cannot be used).
+    wchar_t tmpName[MAX_PATH + 1]{};
+    const std::wstring tempDir = GetTempDir();
+    if (tempDir.empty() || GetTempFileNameW(tempDir.c_str(), L"NRF", 0, tmpName) == 0) return false;
+    DeleteFileW(tmpName); // reuse the unique stem with a .cmd extension
+    const std::wstring cmdPath = std::wstring(tmpName) + L".cmd";
 
-    std::string text = "@echo off\r\nsetlocal\r\n:wait\r\n";
-    text += "tasklist /FI \"PID eq " + std::to_string(ownerPid) + "\" /NH | findstr /I /C:\"" +
-            std::to_string(ownerPid) + "\" >nul 2>&1\r\n";
-    text += "if not errorlevel 1 (\r\n  ping -n 2 127.0.0.1 >nul 2>&1\r\n  goto wait\r\n)\r\n";
-    text += "move /Y \"" + WideToAnsi(downloadedPath) + "\" \"" + WideToAnsi(exePath) +
-            "\" >nul 2>&1\r\n";
+    const std::string exeAnsi = WideToAnsi(PreferShortPath(exePath));
+    const std::string srcAnsi = WideToAnsi(PreferShortPath(downloadedPath));
+    if (exeAnsi.empty() || srcAnsi.empty() || exeAnsi.find('"') != std::string::npos ||
+        srcAnsi.find('"') != std::string::npos) return false;
+    std::string text = "@echo off\r\nsetlocal\r\n:check\r\nset \"alive=\"\r\n";
+    text += "for /f \"tokens=2 delims=,\" %%A in ('tasklist /FI \"PID eq " +
+            std::to_string(ownerPid) + "\" /FO CSV /NH 2^>nul') do set \"alive=%%~A\"\r\n";
+    text += "if \"%alive%\"==\"" + std::to_string(ownerPid) + "\" (\r\n";
+    text += "  ping -n 2 127.0.0.1 >nul 2>&1\r\n  goto check\r\n)\r\n";
+    text += "move /Y \"" + srcAnsi + "\" \"" + exeAnsi + "\" >nul 2>&1\r\n";
     text += "if errorlevel 1 goto done\r\n";
-    text += "start \"\" \"" + WideToAnsi(exePath) + "\"\r\n";
+    text += "start \"\" \"" + exeAnsi + "\"\r\n";
     text += ":done\r\ndel \"%~f0\" >nul 2>&1\r\n";
 
     HANDLE file = CreateFileW(cmdPath.c_str(), GENERIC_WRITE, 0, nullptr,
-                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                              CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) return false;
     DWORD written = 0;
     const bool wrote = WriteFile(file, text.data(), static_cast<DWORD>(text.size()), &written, nullptr) &&
                        written == text.size();
     CloseHandle(file);
-    if (!wrote) return false;
+    if (!wrote) {
+        DeleteFileW(cmdPath.c_str());
+        return false;
+    }
 
     const std::wstring cmdLine = L"cmd.exe /c \"" + cmdPath + L"\"";
     STARTUPINFOW si{};

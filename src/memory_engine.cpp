@@ -891,8 +891,10 @@ struct ActiveWorldContext : WorldIdentity {
     bool rosterPending = false;
     uintptr_t verifiedFrame = 0;
     uintptr_t predictedFrame = 0;
+#ifdef NRFW_SLIM_BUILD
     uintptr_t playersApi = 0;
     uintptr_t viewFrame = 0;
+#endif
     FrameEcsCache verEcs{};
     FrameEcsCache predEcs{};
     ComponentLoc verHealthLoc{};
@@ -4695,10 +4697,6 @@ void SaveGatherBaseline(uint32_t pid, const std::vector<GatherBaselineEntry>& en
     else DeleteFileW(tmp.c_str());
 }
 
-void ClearGatherBaseline() {
-    const std::wstring path = GatherBaselineFilePath();
-    if (!path.empty()) DeleteFileW(path.c_str());
-}
 #endif
 
 struct TrainerEngine::Impl {
@@ -8179,8 +8177,10 @@ struct TrainerEngine::Impl {
             !proc.Read(predictedFrame + kOffFrameActivePlayers, predictedPlayers)) {
             return fail(WorldResolveFailure::PlayerLinkMismatch);
         }
+#ifdef NRFW_SLIM_BUILD
         out.playersApi = playersApi;
         out.viewFrame = viewFrame;
+#endif
         const uint32_t localBit = 1u << (out.playerRef - 1);
         if ((activePlayers & predictedPlayers & localBit) == 0) {
             return fail(WorldResolveFailure::LocalBitMissing);
@@ -12855,6 +12855,7 @@ struct TrainerEngine::Impl {
         parryAppliedMult = effective;
     }
 
+#ifdef NRFW_SLIM_BUILD
     struct GatherRestorePage {
         uintptr_t base = 0;
         size_t begin = 0; // range in the sorted order vector
@@ -12941,6 +12942,8 @@ struct TrainerEngine::Impl {
         return 0;
     }
 
+#endif
+
     void RestoreGatherDropTargets() {
         if (!proc.IsAttached() || !proc.IsProcessAlive()) {
             gatherLootTargets.clear();
@@ -12948,6 +12951,7 @@ struct TrainerEngine::Impl {
             gatherLootAppliedMult = 1;
             return;
         }
+#ifdef NRFW_SLIM_BUILD
         // Each 8-byte WriteProcessMemory to the live game costs ~10 ms here
         // (~10 s for ~900 targets). Targets cluster into a few dozen 4 KB pages,
         // so read each page once, patch all target fields in the buffer, and
@@ -13003,6 +13007,23 @@ struct TrainerEngine::Impl {
             GatherRestoreJob job{this, &order, &pages, 0, pageCount};
             GatherRestoreThreadProc(&job);
         }
+#else
+        // Upstream behaviour: restore each target individually.
+        struct IntPair { int32_t minVal; int32_t maxVal; };
+        for (auto& tgt : gatherLootTargets) {
+            IntPair cur{};
+            if (proc.Read<IntPair>(tgt.amountAddr, cur) &&
+                ((cur.minVal == tgt.lastMin && cur.maxVal == tgt.lastMax) ||
+                 (cur.minVal == tgt.origMin && cur.maxVal == tgt.origMax))) {
+                if (cur.minVal != tgt.origMin || cur.maxVal != tgt.origMax) {
+                    const IntPair orig{tgt.origMin, tgt.origMax};
+                    proc.Write<IntPair>(tgt.amountAddr, orig);
+                }
+                tgt.lastMin = tgt.origMin;
+                tgt.lastMax = tgt.origMax;
+            }
+        }
+#endif
         gatherLootAppliedMult = 1;
     }
 
@@ -13196,9 +13217,10 @@ struct TrainerEngine::Impl {
                 gatherLootTargets.clear();
                 gatherLootTargetsResolved = false;
                 gatherLootAppliedMult = 1;
-#ifdef NRFW_SLIM_BUILD
-                ClearGatherBaseline();
-#endif
+                // Keep the persistent baseline: a scene reload may have unloaded
+                // only part of the old targets while siblings still hold scaled
+                // values; re-resolving with the current values as the baseline
+                // would compound the multiplier.
                 return;
             }
             currentVals[i] = cur;

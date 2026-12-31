@@ -63,5 +63,17 @@ if (fs.existsSync(outFile) && validSimulatorHtml(fs.readFileSync(outFile))) {
   console.warn('[simulator] network unavailable; reusing existing src/slim_simulator.html');
   process.exit(0);
 }
-console.error('[simulator] no simulator HTML available (src/slim_simulator.html missing)');
-process.exit(1);
+// Fresh clone offline: ship a tiny placeholder so the build still succeeds.
+// The app fetches the real simulator page in the background on first launch.
+const placeholder = `<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>恶意不息配装模拟器</title></head>
+<body style="background:#141314;color:#e8e4e1;font-family:system-ui,sans-serif;padding:32px">
+<h1>恶意不息配装模拟器</h1>
+<p>首次构建时未能联网下载完整模拟器页面（约 4 MB）。</p>
+<p>请保持网络畅通后重新启动小地图程序，程序会自动在后台下载最新模拟器并缓存到本地；再次点击模拟器按钮即可打开。</p>
+</body></html>
+`;
+fs.writeFileSync(outFile, placeholder);
+console.warn('[simulator] network unavailable and no cached page; wrote offline placeholder -> src/slim_simulator.html');
+process.exit(0);

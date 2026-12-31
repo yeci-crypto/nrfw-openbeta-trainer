@@ -28,6 +28,22 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+# Zig writes compiler warnings to stderr. Windows PowerShell 5.1 turns native
+# stderr output into terminating NativeCommandError records under EAP=Stop, so
+# invoke toolchain commands with EAP temporarily relaxed and check the exit code.
+function Invoke-Tool {
+    param([string]$Exe, [string[]]$Arguments)
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & $Exe @Arguments
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+    return $code
+}
+
 $RootDir    = $PSScriptRoot
 $SrcDir     = Join-Path $RootDir "src"
 $ScriptsDir = Join-Path $RootDir "scripts"
@@ -281,9 +297,9 @@ $LinkInputs = @()
 
 if (Test-Path $RcFile) {
     Write-Host "[1/3] Compiling resources (app.rc)..."
-    & $ZigExe rc "/I$SrcDir" "/fo" $ResFile $RcFile
-    if ($LASTEXITCODE -ne 0) {
-        throw "Resource compilation failed with exit code $LASTEXITCODE"
+    $rcExit = Invoke-Tool -Exe $ZigExe -Arguments @("rc", "/I$SrcDir", "/fo", $ResFile, $RcFile)
+    if ($rcExit -ne 0) {
+        throw "Resource compilation failed with exit code $rcExit"
     }
     $LinkInputs += $ResFile
 }
@@ -380,9 +396,9 @@ $CompileArgs = @(
 )
 
 Write-Host "[2/3] Building $(Split-Path -Leaf $OutExe)..."
-& $ZigExe @CompileArgs
-if ($LASTEXITCODE -ne 0) {
-    throw "Build failed with exit code $LASTEXITCODE"
+$buildExit = Invoke-Tool -Exe $ZigExe -Arguments $CompileArgs
+if ($buildExit -ne 0) {
+    throw "Build failed with exit code $buildExit"
 }
 
 # 3. Verify PE import table has ZERO non-system DLL dependencies
