@@ -24,6 +24,7 @@
 #include "moonknight_venompool_provenance.hpp"
 #include "slim_diag.hpp"
 #include "slim_radar.hpp"
+#include "slim_interior_maps.hpp"
 #include "slim_game_sync.hpp"
 #include "slim_simulator.hpp"
 #include "theme.hpp"
@@ -1761,6 +1762,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     slim::ShutdownSimulator();
     g.engine.reset();
     g.visualRadar.Invalidate();
+    slim::ShutdownInteriorMaps();
     g.assets.Shutdown();
     DestroyFonts();
     if (appIconBig) DestroyIcon(appIconBig);

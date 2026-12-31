@@ -12,6 +12,7 @@
 #include "asset_loader.hpp"
 #include "asset_manifest.hpp"
 #include "finley_catalog.hpp"
+#include "slim_interior_maps.hpp"
 #include "theme.hpp"
 #include "trainer_api.hpp"
 
@@ -173,14 +174,42 @@ public:
         disc = {cx, cy, radius, true};
 
         UpdatePose(snap);
-        const bool trench = poseValid_ && nrfw::InBlackTrench(poseX_, poseZ_);
+        // Map selection: interior/cave ortho maps win by player bounds (their
+        // coordinates are disjoint from the surface and Black Trench); then
+        // Black Trench; otherwise the Isola Sacra surface map.
+        const InteriorMapInfo* interior = poseValid_ ? FindInteriorMap(poseX_, poseZ_) : nullptr;
+        const bool trench = !interior && poseValid_ && nrfw::InBlackTrench(poseX_, poseZ_);
         float u = 0, v = 0;
-        nrfw::ProjectActiveMap(trench, poseX_, poseZ_, u, v);
-        const bool onMap = poseValid_ && nrfw::IsMapUvOnSurface(u, v);
-        const auto* terrain = (assets.IsLoaded() && onMap)
-            ? assets.GetSprite(nrfw::GetUiSpriteAssetIndex(
-                  trench ? nrfw::UiSprite::MapBlackTrench : nrfw::UiSprite::MapIsolaSacra), true)
-            : nullptr;
+        const trainer::DecodedSprite* terrain = nullptr;
+        HBITMAP mapBitmap = nullptr;
+        int mapW = 0, mapH = 0;
+        float mapScale = nrfw::kIsolaMapScale;
+        int mapKey = 0; // 0 Isola, 1 Black Trench, 2+ interior index
+        if (interior) {
+            const InteriorMapImage* img = GetInteriorMapImage(interior->index);
+            if (img && img->bitmap) {
+                ProjectInteriorUv(*interior, poseX_, poseZ_, u, v);
+                mapBitmap = img->bitmap;
+                mapW = img->width;
+                mapH = img->height;
+                mapScale = 1.0f / interior->sizeX;
+                mapKey = 2 + interior->index;
+            }
+        } else {
+            nrfw::ProjectActiveMap(trench, poseX_, poseZ_, u, v);
+            const bool onMap = poseValid_ && nrfw::IsMapUvOnSurface(u, v);
+            terrain = (assets.IsLoaded() && onMap)
+                ? assets.GetSprite(nrfw::GetUiSpriteAssetIndex(
+                      trench ? nrfw::UiSprite::MapBlackTrench : nrfw::UiSprite::MapIsolaSacra), true)
+                : nullptr;
+            if (terrain) {
+                mapBitmap = terrain->hBitmap;
+                mapW = terrain->width;
+                mapH = terrain->height;
+                mapScale = trench ? nrfw::kTrenchScale : nrfw::kIsolaMapScale;
+                mapKey = trench ? 1 : 0;
+            }
+        }
 
         const int w = rect.right - rect.left, h = rect.bottom - rect.top;
         if (!bgValid_ || bgW_ != w || bgH_ != h || bgDpi_ != dpi) {
@@ -194,6 +223,15 @@ public:
             const float pxPerMeter = static_cast<float>(radius) / kRangeMeters;
             mapped = PaintTerrain(*terrain, cx - rect.left, cy - rect.top, radius,
                                   u, v, pxPerMeter, trench);
+            if (!mapped) {
+                mapCached_ = false;
+                EnsureBg(dc, w, h, dpi);
+            }
+        } else if (showBackdrop && mapBitmap) {
+            const float pxPerMeter = static_cast<float>(radius) / kRangeMeters;
+            mapped = PaintTerrainBitmap(mapBitmap, mapW, mapH, mapScale, mapKey,
+                                        cx - rect.left, cy - rect.top, radius,
+                                        u, v, pxPerMeter);
             if (!mapped) {
                 mapCached_ = false;
                 EnsureBg(dc, w, h, dpi);
@@ -425,21 +463,30 @@ private:
 
     bool PaintTerrain(const trainer::DecodedSprite& map, int cx, int cy, int radius,
                       float u, float v, float pxPerMeter, bool trench) {
+        return PaintTerrainBitmap(map.hBitmap, map.width, map.height,
+                                  trench ? nrfw::kTrenchScale : nrfw::kIsolaMapScale,
+                                  trench ? 1 : 0, cx, cy, radius, u, v, pxPerMeter);
+    }
+
+    bool PaintTerrainBitmap(HBITMAP mapBitmap, int mapWidth, int mapHeight, float mapScale,
+                            int mapKey, int cx, int cy, int radius,
+                            float u, float v, float pxPerMeter) {
         using namespace trainer::theme;
-        const float side = pxPerMeter / (trench ? nrfw::kTrenchScale : nrfw::kIsolaMapScale);
+        if (!mapBitmap || mapWidth <= 0 || mapHeight <= 0) return false;
+        const float side = pxPerMeter / mapScale;
         const int left = cx - std::lround(u * side), top = cy - std::lround(v * side);
-        if (mapCached_ && mapWasTrench_ == trench && mapLeft_ == left &&
+        if (mapCached_ && mapKey_ == mapKey && mapLeft_ == left &&
             mapTop_ == top && std::fabs(mapSide_ - side) < 0.01f) return true;
         if (!mapSrcDc_) mapSrcDc_ = CreateCompatibleDC(bgDc_);
         if (!mapSrcDc_) return false;
 
         const int r = radius - 1;
         const RECT disc{cx - r, cy - r, cx + r + 1, cy + r + 1};
-        const float sx = side / map.width, sy = side / map.height;
+        const float sx = side / mapWidth, sy = side / mapHeight;
         const int x0 = std::max(0, static_cast<int>(std::floor((disc.left - left) / sx)));
         const int y0 = std::max(0, static_cast<int>(std::floor((disc.top - top) / sy)));
-        const int x1 = std::min(map.width, static_cast<int>(std::ceil((disc.right - left) / sx)));
-        const int y1 = std::min(map.height, static_cast<int>(std::ceil((disc.bottom - top) / sy)));
+        const int x1 = std::min(mapWidth, static_cast<int>(std::ceil((disc.right - left) / sx)));
+        const int y1 = std::min(mapHeight, static_cast<int>(std::ceil((disc.bottom - top) / sy)));
         if (x1 <= x0 || y1 <= y0) return false;
         const int dx = left + std::lround(x0 * sx), dy = top + std::lround(y0 * sy);
         const int dw = left + std::lround(x1 * sx) - dx, dh = top + std::lround(y1 * sy) - dy;
@@ -453,7 +500,7 @@ private:
             FillSolidRect(bgDc_, disc, kSlimMapBackdrop);
             SetStretchBltMode(bgDc_, HALFTONE);
             SetBrushOrgEx(bgDc_, 0, 0, nullptr);
-            const auto old = SelectObject(mapSrcDc_, map.hBitmap);
+            const auto old = SelectObject(mapSrcDc_, mapBitmap);
             ok = old && StretchBlt(bgDc_, dx, dy, dw, dh, mapSrcDc_, x0, y0, x1 - x0, y1 - y0, SRCCOPY);
             if (old) SelectObject(mapSrcDc_, old);
         }
@@ -461,7 +508,7 @@ private:
         mapLeft_ = left;
         mapTop_ = top;
         mapSide_ = side;
-        mapWasTrench_ = trench;
+        mapKey_ = mapKey;
         mapCached_ = ok;
         return ok;
     }
@@ -616,7 +663,7 @@ private:
 
     HDC mapSrcDc_ = nullptr;
     bool mapCached_ = false;
-    bool mapWasTrench_ = false;
+    int mapKey_ = -1;
     int mapLeft_ = 0, mapTop_ = 0;
     float mapSide_ = 0;
 

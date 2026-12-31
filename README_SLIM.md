@@ -176,7 +176,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\test-session.ps1
 
 界面隐身通过沿玩家视图链读取 `PlayerMenu` 状态机的当前状态实现，据此判断任意游戏内菜单是否打开。
 
-地图投影复用游戏地形底图与官方投影，以玩家为中心、120 米为半径实时绘制圆盘。
+地图投影复用游戏地形底图与官方投影，以玩家为中心、120 米为半径实时绘制圆盘。洞穴与地下／室内场景使用游戏自带的各场景俯视地图（`*_ortho`，共 19 张：丘陵洞穴 A/B、药水商洞穴、狼穴、海岸酒窖、神庙、酒馆、玩家住宅、据点等，见 `src/slim_interior_maps.pak`）；按玩家世界坐标落在哪张地图的边界内自动切换，离开后回到地表或黑沟地图。
 
 内置配装模拟器：程序用 WebView2（Microsoft Edge 的 Chromium 内核）承载一个独立的顶层窗口（宽度最大 1600 px、屏幕更窄时自适应，高度占满工作区，自动停靠在小地图左侧或右侧有空间的一边且不遮盖小地图）。模拟器单文件 HTML 与 `WebView2Loader.dll` 作为 RCDATA 资源内嵌在 EXE 中，运行时解出到 `%LOCALAPPDATA%\NRFWOpenBetaTrainer\simulator\`，通过 `sim.local` 虚拟主机离线加载；WebView2 运行时与系统 Edge 共享（Windows 11 预装，缺失时会给出提示）。模拟器页面在每次 slim 构建时由 `scripts/fetch_simulator.mjs` 从模拟器最新发布（GitHub Pages）拉取并嵌入，带 ETag 缓存，断网时沿用上次下载的文件。程序启动约 3.5 秒后会在后台预热：提前解出页面与加载器并创建 WebView2 环境，关闭模拟器窗口时保留该环境到程序退出，因此首次点击和再次打开都只需创建控制器与加载页面；预热失败不会提示，点击时会照常重试并给出错误说明。
 
