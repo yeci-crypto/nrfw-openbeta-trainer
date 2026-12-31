@@ -1449,6 +1449,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         CreateFonts();
         PlaceWindowInitially();
         SetTimer(hwnd, 1, 100, nullptr);
+        // One-shot idle prewarm for the embedded simulator (WebView2) so the
+        // first click opens quickly without delaying startup.
+        SetTimer(hwnd, 2, 3500, nullptr);
         slim::diag::Log(L"UI", L"WM_CREATE hwnd=%p dpi=%u rect=(%d,%d %dx%d)", hwnd, g.dpi,
                         g.cfg.posX, g.cfg.posY, S(WIN_W), S(ComputeLayout().totalH));
         return 0;
@@ -1470,6 +1473,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TIMER: {
         slim::AutoUpdateRequestCheck();
         TrackForegroundWindow();
+        if (wp == 2) {
+            KillTimer(hwnd, 2);
+            slim::PrewarmSimulator(g.inst);
+            return 0;
+        }
         if (wp == 1 && g.engine) {
             const ULONGLONG hbNow = GetTickCount64();
             static ULONGLONG lastHbMs = 0;

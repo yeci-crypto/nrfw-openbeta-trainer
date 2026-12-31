@@ -26,6 +26,11 @@ void RequestSimulatorGameSync();
 // assets / WebView2 runtime are unavailable (a message box explains why).
 bool OpenSimulatorWindow(HINSTANCE instance, HWND owner);
 
+// Optional idle prewarm: extracts the embedded page/loader and starts the
+// WebView2 environment in advance so the first open is fast. Call on the UI
+// thread; failures are silent and retried by OpenSimulatorWindow.
+void PrewarmSimulator(HINSTANCE instance);
+
 // Closes the simulator window if open and releases its WebView2 objects.
 void ShutdownSimulator();
 

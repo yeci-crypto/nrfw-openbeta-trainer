@@ -13,7 +13,12 @@
 
 #include <string>
 
+// The SDK header carries an MSVC-only #pragma warning; silence clang's
+// unknown-pragma warning here (stderr warnings make the PS build wrapper abort).
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunknown-pragmas"
 #include "WebView2.h"
+#pragma clang diagnostic pop
 
 namespace nrfw::slim {
 namespace {
@@ -43,7 +48,12 @@ std::wstring g_htmlDir;
 std::wstring g_htmlPath;
 bool g_classRegistered = false;
 bool g_navLogged = false;
+bool g_assetsReady = false;
+bool g_envCreating = false;
+bool g_comInitialized = false;
 std::function<std::string()> g_syncProvider;
+
+void StartEnvironment();
 
 std::wstring LocalAppDataDir() {
     wchar_t buf[MAX_PATH] = {};
@@ -193,10 +203,9 @@ void ReleaseWebView() {
         g_ctrl->Release();
         g_ctrl = nullptr;
     }
-    if (g_env) {
-        g_env->Release();
-        g_env = nullptr;
-    }
+    // Keep g_env alive after the window closes: the prewarmed WebView2
+    // environment makes the next open near-instant. It is released in
+    // ShutdownSimulator when the app exits.
     g_navLogged = false;
 }
 
@@ -361,6 +370,18 @@ public:
     }
 };
 
+// Creates the WebView2 controller on the current simulator window when both
+// the window and the (possibly prewarmed) environment are ready.
+void CreateControllerIfReady() {
+    if (!g_env || !g_simHwnd || g_ctrl) return;
+    CtlHandler* ch = new CtlHandler();
+    const HRESULT h = g_env->CreateCoreWebView2Controller(g_simHwnd, ch);
+    ch->Release();
+    if (FAILED(h)) {
+        diag::Log(L"SIM", L"CreateCoreWebView2Controller call failed hr=0x%08lX", static_cast<unsigned long>(h));
+    }
+}
+
 class EnvHandler final : public ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler {
     LONG ref_ = 1;
 
@@ -381,21 +402,50 @@ public:
         return static_cast<ULONG>(c);
     }
     HRESULT STDMETHODCALLTYPE Invoke(HRESULT hr, ICoreWebView2Environment* env) override {
+        g_envCreating = false;
         if (FAILED(hr) || !env) {
             diag::Log(L"SIM", L"environment failed hr=0x%08lX", static_cast<unsigned long>(hr));
+            if (g_simHwnd && IsWindow(g_simHwnd)) {
+                MessageBoxW(g_simHwnd,
+                            L"无法启动内置配装模拟器：需要 Microsoft Edge WebView2 运行时。\n"
+                            L"Windows 11 通常已自带；如缺失请安装 WebView2 Runtime 后重试。",
+                            kSimWindowTitle, MB_ICONERROR | MB_OK);
+                DestroyWindow(g_simHwnd);
+            }
             return S_OK;
         }
         g_env = env;
         g_env->AddRef();
-        CtlHandler* ch = new CtlHandler();
-        const HRESULT h = g_env->CreateCoreWebView2Controller(g_simHwnd, ch);
-        ch->Release();
-        if (FAILED(h)) {
-            diag::Log(L"SIM", L"CreateCoreWebView2Controller call failed hr=0x%08lX", static_cast<unsigned long>(h));
-        }
+        diag::Log(L"SIM", L"environment ready%s", g_simHwnd ? L" (open request pending)" : L" (prewarmed)");
+        CreateControllerIfReady();
         return S_OK;
     }
 };
+
+void StartEnvironment() {
+    if (g_env || g_envCreating || !g_createEnv) return;
+    if (!g_comInitialized) {
+        CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        g_comInitialized = true;
+    }
+    const std::wstring userData = DataDir() + L"\\WebView2";
+    EnsureDirectory(userData);
+    g_envCreating = true;
+    EnvHandler* eh = new EnvHandler();
+    const HRESULT hr = g_createEnv(nullptr, userData.c_str(), nullptr, eh);
+    eh->Release();
+    if (FAILED(hr)) {
+        g_envCreating = false;
+        diag::Log(L"SIM", L"create environment failed hr=0x%08lX", static_cast<unsigned long>(hr));
+        if (g_simHwnd && IsWindow(g_simHwnd)) {
+            MessageBoxW(g_simHwnd,
+                        L"无法启动内置配装模拟器：需要 Microsoft Edge WebView2 运行时。\n"
+                        L"Windows 11 通常已自带；如缺失请安装 WebView2 Runtime 后重试。",
+                        kSimWindowTitle, MB_ICONERROR | MB_OK);
+            DestroyWindow(g_simHwnd);
+        }
+    }
+}
 
 LRESULT CALLBACK SimWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
@@ -468,6 +518,35 @@ void SetSimulatorSyncProvider(std::function<std::string()> provider) {
     g_syncProvider = std::move(provider);
 }
 
+// Extract the embedded page + loader and start the WebView2 environment ahead
+// of time, so the first click on the simulator button only has to create the
+// controller and navigate. Failures are silent (the normal open path reports
+// them); called on the UI thread from a one-shot timer after startup.
+void PrewarmSimulator(HINSTANCE instance) {
+    if (!instance) instance = GetModuleHandleW(nullptr);
+    if (g_simHwnd || g_env || g_envCreating) return;
+    const ULONGLONG t0 = GetTickCount64();
+    if (!g_assetsReady) {
+        const std::wstring data = DataDir();
+        EnsureDirectory(data);
+        g_htmlDir = data + L"\\simulator";
+        EnsureDirectory(g_htmlDir);
+        g_htmlPath = g_htmlDir + L"\\index.html";
+        std::wstring error;
+        if (!WriteSimulatorHtml(instance, g_htmlPath)) {
+            diag::Log(L"SIM", L"prewarm skipped: html extract failed");
+            return;
+        }
+        if (!EnsureLoader(instance, error)) {
+            diag::Log(L"SIM", L"prewarm skipped: %ls", error.c_str());
+            return;
+        }
+        g_assetsReady = true;
+        diag::Log(L"SIM", L"prewarm assets ready in %llu ms", (unsigned long long)(GetTickCount64() - t0));
+    }
+    StartEnvironment();
+}
+
 bool OpenSimulatorWindow(HINSTANCE instance, HWND owner) {
     if (!instance) instance = GetModuleHandleW(nullptr);
     if (g_simHwnd && IsWindow(g_simHwnd)) {
@@ -477,22 +556,24 @@ bool OpenSimulatorWindow(HINSTANCE instance, HWND owner) {
         return true;
     }
 
-    const std::wstring data = DataDir();
-    EnsureDirectory(data);
-    g_htmlDir = data + L"\\simulator";
-    EnsureDirectory(g_htmlDir);
-    g_htmlPath = g_htmlDir + L"\\index.html";
-
-    std::wstring error;
-    if (!WriteSimulatorHtml(instance, g_htmlPath)) {
-        error = L"内置配装模拟器页面缺失。";
-    } else {
-        EnsureLoader(instance, error);
-    }
-    if (!error.empty()) {
-        diag::Log(L"SIM", L"open failed: %ls", error.c_str());
-        MessageBoxW(owner, error.c_str(), kSimWindowTitle, MB_ICONERROR | MB_OK);
-        return false;
+    if (!g_assetsReady) {
+        const std::wstring data = DataDir();
+        EnsureDirectory(data);
+        g_htmlDir = data + L"\\simulator";
+        EnsureDirectory(g_htmlDir);
+        g_htmlPath = g_htmlDir + L"\\index.html";
+        std::wstring error;
+        if (!WriteSimulatorHtml(instance, g_htmlPath)) {
+            error = L"内置配装模拟器页面缺失。";
+        } else {
+            EnsureLoader(instance, error);
+        }
+        if (!error.empty()) {
+            diag::Log(L"SIM", L"open failed: %ls", error.c_str());
+            MessageBoxW(owner, error.c_str(), kSimWindowTitle, MB_ICONERROR | MB_OK);
+            return false;
+        }
+        g_assetsReady = true;
     }
     if (!EnsureWindowClass(instance)) {
         MessageBoxW(owner, L"无法注册配装模拟器窗口。", kSimWindowTitle, MB_ICONERROR | MB_OK);
@@ -556,20 +637,12 @@ bool OpenSimulatorWindow(HINSTANCE instance, HWND owner) {
               w, h, x, y, mapRect.left, mapRect.top, mapRect.right, mapRect.bottom,
               work.left, work.top, work.right, work.bottom, g_simHwnd);
 
-    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    const std::wstring userData = data + L"\\WebView2";
-    EnsureDirectory(userData);
-    EnvHandler* eh = new EnvHandler();
-    const HRESULT hr = g_createEnv(nullptr, userData.c_str(), nullptr, eh);
-    eh->Release();
-    if (FAILED(hr)) {
-        diag::Log(L"SIM", L"create environment failed hr=0x%08lX", static_cast<unsigned long>(hr));
-        MessageBoxW(g_simHwnd,
-                    L"无法启动内置配装模拟器：需要 Microsoft Edge WebView2 运行时。\n"
-                    L"Windows 11 通常已自带；如缺失请安装 WebView2 Runtime 后重试。",
-                    kSimWindowTitle, MB_ICONERROR | MB_OK);
-        DestroyWindow(g_simHwnd);
-        return false;
+    if (g_env) {
+        diag::Log(L"SIM", L"using prewarmed environment");
+        CreateControllerIfReady();
+    } else {
+        // Starts the environment; EnvHandler creates the controller once ready.
+        StartEnvironment();
     }
     return true;
 }
@@ -580,6 +653,11 @@ void ShutdownSimulator() {
     }
     g_simHwnd = nullptr;
     ReleaseWebView();
+    if (g_env) {
+        g_env->Release();
+        g_env = nullptr;
+    }
+    g_envCreating = false;
 }
 
 bool IsSimulatorWindowOpen() {
