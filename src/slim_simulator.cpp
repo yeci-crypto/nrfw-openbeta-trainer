@@ -9,6 +9,7 @@
 #include "slim_diag.hpp"
 
 #include <windows.h>
+#include <windowsx.h>
 #include <objbase.h>
 #include <winhttp.h>
 
@@ -72,6 +73,13 @@ std::function<std::string()> g_syncProvider;
 std::atomic<bool> g_onlineCheckStarted{false};
 std::atomic<bool> g_onlineStop{false};
 HANDLE g_onlineThread = nullptr;
+// Borderless custom title bar (host-drawn) so the simulator window has no OS
+// frame while keeping drag + close behaviour.
+int g_simBarH = 34;
+HFONT g_simTitleFont = nullptr;
+bool g_closeHover = false;
+bool g_closeTracking = false;
+HWND g_simPrevForeground = nullptr;
 
 void StartEnvironment();
 
@@ -450,11 +458,53 @@ void StartOnlineRefresh(HINSTANCE instance) {
     }
 }
 
+int SimDpi(HWND hwnd) {
+    const UINT d = hwnd ? GetDpiForWindow(hwnd) : 96;
+    return d ? static_cast<int>(d) : 96;
+}
+
+RECT SimCloseRect(HWND hwnd) {
+    RECT rc{};
+    GetClientRect(hwnd, &rc);
+    const int bw = std::min<int>(MulDiv(46, SimDpi(hwnd), 96), rc.right);
+    return RECT{rc.right - bw, 0, rc.right, g_simBarH};
+}
+
+void EnsureSimTitleFont(HWND hwnd) {
+    if (g_simTitleFont) return;
+    const int dpi = SimDpi(hwnd);
+    g_simTitleFont = CreateFontW(-MulDiv(9, dpi, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                 DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                 CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
+}
+
+void RestoreSimulatorForeground() {
+    const HWND prev = g_simPrevForeground;
+    g_simPrevForeground = nullptr;
+    if (!prev || !IsWindow(prev)) return;
+    const HWND fg = GetForegroundWindow();
+    if (fg == prev) return;
+    if (IsIconic(prev)) ShowWindow(prev, SW_RESTORE);
+    const DWORD fgThread = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
+    const DWORD prevThread = GetWindowThreadProcessId(prev, nullptr);
+    const DWORD curThread = GetCurrentThreadId();
+    const bool a1 = fgThread != 0 && fgThread != curThread &&
+                    AttachThreadInput(curThread, fgThread, TRUE) != FALSE;
+    const bool a2 = prevThread != 0 && prevThread != curThread && prevThread != fgThread &&
+                    AttachThreadInput(curThread, prevThread, TRUE) != FALSE;
+    BringWindowToTop(prev);
+    SetForegroundWindow(prev);
+    if (a2) AttachThreadInput(curThread, prevThread, FALSE);
+    if (a1) AttachThreadInput(curThread, fgThread, FALSE);
+}
+
 void ApplyBounds() {
     if (!g_ctrl || !g_simHwnd) return;
     RECT rc{};
     GetClientRect(g_simHwnd, &rc);
-    g_ctrl->put_Bounds(rc);
+    RECT body{0, g_simBarH, rc.right, rc.bottom};
+    if (body.bottom < body.top) body.bottom = body.top;
+    g_ctrl->put_Bounds(body);
 }
 
 void ReleaseWebView() {
@@ -711,23 +761,162 @@ void StartEnvironment() {
     }
 }
 
+void PaintSimChrome(HWND hwnd) {
+    PAINTSTRUCT ps{};
+    HDC dc = BeginPaint(hwnd, &ps);
+    if (!dc) return;
+    RECT rc{};
+    GetClientRect(hwnd, &rc);
+    const int dpi = SimDpi(hwnd);
+    const int barH = g_simBarH;
+    const RECT bar{0, 0, rc.right, barH};
+    HBRUSH bg = CreateSolidBrush(RGB(0x14, 0x13, 0x14));
+    FillRect(dc, &bar, bg);
+    DeleteObject(bg);
+    const RECT closeRc = SimCloseRect(hwnd);
+    if (g_closeHover) {
+        HBRUSH hover = CreateSolidBrush(RGB(0xC4, 0x2B, 0x1C));
+        FillRect(dc, &closeRc, hover);
+        DeleteObject(hover);
+    }
+    // Title text
+    EnsureSimTitleFont(hwnd);
+    HGDIOBJ oldFont = g_simTitleFont ? SelectObject(dc, g_simTitleFont) : nullptr;
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, RGB(0xE8, 0xE4, 0xE1));
+    RECT trc{MulDiv(12, dpi, 96), 0, closeRc.left - MulDiv(8, dpi, 96), barH};
+    DrawTextW(dc, kSimWindowTitle, -1, &trc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    if (oldFont) SelectObject(dc, oldFont);
+    // Close X (2px stroke, matches minimap rim icon language)
+    const int cx = (closeRc.left + closeRc.right) / 2;
+    const int cy = (closeRc.top + closeRc.bottom) / 2;
+    const int r = MulDiv(5, dpi, 96);
+    const int penW = std::max(1, MulDiv(2, dpi, 96));
+    HPEN pen = CreatePen(PS_SOLID, penW, g_closeHover ? RGB(0xFF, 0xFF, 0xFF) : RGB(0xC8, 0xC4, 0xC4));
+    HGDIOBJ op = SelectObject(dc, pen);
+    MoveToEx(dc, cx - r, cy - r, nullptr);
+    LineTo(dc, cx + r + 1, cy + r + 1);
+    MoveToEx(dc, cx + r, cy - r, nullptr);
+    LineTo(dc, cx - r - 1, cy + r + 1);
+    SelectObject(dc, op);
+    DeleteObject(pen);
+    // Subtle divider under the title bar
+    HPEN line = CreatePen(PS_SOLID, 1, RGB(0x2A, 0x28, 0x2A));
+    HGDIOBJ lp = SelectObject(dc, line);
+    MoveToEx(dc, 0, barH - 1, nullptr);
+    LineTo(dc, rc.right, barH - 1);
+    SelectObject(dc, lp);
+    DeleteObject(line);
+    EndPaint(hwnd, &ps);
+}
+
 LRESULT CALLBACK SimWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
+    case WM_CREATE: {
+        const int dpi = SimDpi(hwnd);
+        g_simBarH = MulDiv(34, dpi, 96);
+        EnsureSimTitleFont(hwnd);
+        return 0;
+    }
+    case WM_DPICHANGED: {
+        if (g_simTitleFont) {
+            DeleteObject(g_simTitleFont);
+            g_simTitleFont = nullptr;
+        }
+        g_simBarH = MulDiv(34, SimDpi(hwnd), 96);
+        EnsureSimTitleFont(hwnd);
+        const RECT* suggested = reinterpret_cast<const RECT*>(lp);
+        if (suggested) {
+            SetWindowPos(hwnd, nullptr, suggested->left, suggested->top,
+                         suggested->right - suggested->left, suggested->bottom - suggested->top,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        ApplyBounds();
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    }
     case WM_SIZE:
         ApplyBounds();
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    case WM_PAINT:
+        PaintSimChrome(hwnd);
         return 0;
     case WM_ERASEBKGND:
         return 1;
+    case WM_NCHITTEST: {
+        POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        ScreenToClient(hwnd, &pt);
+        RECT rc{};
+        GetClientRect(hwnd, &rc);
+        if (pt.y >= 0 && pt.y < g_simBarH && pt.x >= 0 && pt.x < rc.right) {
+            const RECT cr = SimCloseRect(hwnd);
+            return PtInRect(&cr, pt) ? HTCLIENT : HTCAPTION;
+        }
+        return HTCLIENT;
+    }
+    case WM_NCLBUTTONDBLCLK:
+        return 0; // no maximize on title-bar double click
+    case WM_MOUSEMOVE: {
+        POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        const RECT cr = SimCloseRect(hwnd);
+        const bool hov = pt.y >= 0 && pt.y < g_simBarH && PtInRect(&cr, pt);
+        if (hov != g_closeHover) {
+            g_closeHover = hov;
+            InvalidateRect(hwnd, &cr, FALSE);
+        }
+        if (!g_closeTracking) {
+            TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
+            if (TrackMouseEvent(&tme)) g_closeTracking = true;
+        }
+        return 0;
+    }
+    case WM_MOUSELEAVE: {
+        g_closeTracking = false;
+        if (g_closeHover) {
+            g_closeHover = false;
+            RECT cr = SimCloseRect(hwnd);
+            InvalidateRect(hwnd, &cr, FALSE);
+        }
+        return 0;
+    }
+    case WM_SETCURSOR: {
+        if (LOWORD(lp) == HTCLIENT) {
+            POINT pt{};
+            GetCursorPos(&pt);
+            ScreenToClient(hwnd, &pt);
+            const RECT cr = SimCloseRect(hwnd);
+            SetCursor(LoadCursorW(nullptr, (pt.y >= 0 && pt.y < g_simBarH && PtInRect(&cr, pt))
+                                               ? IDC_HAND : IDC_ARROW));
+            return TRUE;
+        }
+        break;
+    }
+    case WM_LBUTTONDOWN: {
+        POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        const RECT cr = SimCloseRect(hwnd);
+        if (pt.y >= 0 && pt.y < g_simBarH && PtInRect(&cr, pt)) {
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            return 0;
+        }
+        break;
+    }
     case WM_CLOSE:
         DestroyWindow(hwnd);
+        RestoreSimulatorForeground();
         return 0;
     case WM_DESTROY:
         ReleaseWebView();
+        if (g_simTitleFont) {
+            DeleteObject(g_simTitleFont);
+            g_simTitleFont = nullptr;
+        }
         if (g_simHwnd == hwnd) g_simHwnd = nullptr;
         return 0;
     default:
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
+    return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
 bool EnsureWindowClass(HINSTANCE instance) {
@@ -896,9 +1085,17 @@ bool OpenSimulatorWindow(HINSTANCE instance, HWND owner) {
     }
     const int y = static_cast<int>(work.top);
 
+    // Remember the external foreground window so closing the simulator can
+    // hand focus back through WinAPI (AttachThreadInput + SetForegroundWindow).
+    g_simPrevForeground = nullptr;
+    const HWND fgBefore = GetForegroundWindow();
+    if (fgBefore && IsWindow(fgBefore)) {
+        DWORD fgPid = 0;
+        GetWindowThreadProcessId(fgBefore, &fgPid);
+        if (fgPid != GetCurrentProcessId()) g_simPrevForeground = fgBefore;
+    }
     g_simHwnd = CreateWindowExW(WS_EX_APPWINDOW, kSimWindowClass, kSimWindowTitle,
-                                WS_POPUP | WS_CAPTION | WS_SYSMENU,
-                                x, y, w, h, owner, nullptr, instance, nullptr);
+                                WS_POPUP, x, y, w, h, owner, nullptr, instance, nullptr);
     if (!g_simHwnd) {
         diag::Log(L"SIM", L"CreateWindow failed err=%lu", GetLastError());
         MessageBoxW(owner, L"无法创建恶意不息配装模拟器窗口。", kSimWindowTitle, MB_ICONERROR | MB_OK);
@@ -928,6 +1125,7 @@ void ShutdownSimulator() {
     }
     if (g_simHwnd && IsWindow(g_simHwnd)) {
         DestroyWindow(g_simHwnd);
+        RestoreSimulatorForeground();
     }
     g_simHwnd = nullptr;
     ReleaseWebView();

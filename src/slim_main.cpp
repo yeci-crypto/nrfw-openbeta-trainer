@@ -193,7 +193,10 @@ struct App {
     bool everInWorld = false; // hide during later scene transitions / loading too
     int cursorX = -1;
     int cursorY = -1;
-    HWND prevForeground = nullptr; // window focused before clicking the overlay
+    HWND prevForeground = nullptr; // last non-overlay foreground window
+    bool dragging = false;
+    POINT dragCursorStart{};
+    RECT dragWinStart{};
 
     std::vector<Hit> hits;
     int hoverId = H_NONE;
@@ -1497,16 +1500,28 @@ void TrackForegroundWindow() {
     if (IsWindow(fg)) g.prevForeground = fg;
 }
 
+// The overlay is created with WS_EX_NOACTIVATE and returns MA_NOACTIVATE from
+// WM_MOUSEACTIVATE, so clicking it never takes foreground away from the game
+// in the first place. This WinAPI fallback only runs if the overlay somehow
+// became foreground (e.g. a future activation path): it hands focus back to
+// the previous app with AttachThreadInput + SetForegroundWindow, never by
+// synthesizing mouse input (which would make the game attack).
 void RestorePreviousFocus() {
     if (!g.prevForeground || !IsWindow(g.prevForeground)) return;
     if (GetForegroundWindow() != g.hwnd) return; // already back on the game/other app
+    if (IsIconic(g.prevForeground)) ShowWindow(g.prevForeground, SW_RESTORE);
     const HWND fg = GetForegroundWindow();
-    const DWORD fgThread = GetWindowThreadProcessId(fg, nullptr);
+    const DWORD fgThread = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
+    const DWORD prevThread = GetWindowThreadProcessId(g.prevForeground, nullptr);
     const DWORD curThread = GetCurrentThreadId();
-    const bool attached = fgThread != 0 && fgThread != curThread &&
+    const bool attachFg = fgThread != 0 && fgThread != curThread &&
                           AttachThreadInput(curThread, fgThread, TRUE) != FALSE;
+    const bool attachPrev = prevThread != 0 && prevThread != curThread && prevThread != fgThread &&
+                            AttachThreadInput(curThread, prevThread, TRUE) != FALSE;
+    BringWindowToTop(g.prevForeground);
     SetForegroundWindow(g.prevForeground);
-    if (attached) AttachThreadInput(curThread, fgThread, FALSE);
+    if (attachPrev) AttachThreadInput(curThread, prevThread, FALSE);
+    if (attachFg) AttachThreadInput(curThread, fgThread, FALSE);
 }
 
 // Hides the whole overlay while any in-game player menu (inventory, map, trade,
@@ -1653,11 +1668,21 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_ERASEBKGND:
         return 1;
     case WM_MOUSEACTIVATE:
-        // Remember the game/other window that had focus before this click; the
-        // click handler returns focus to it immediately afterwards.
+        // Never activate on click: the game keeps keyboard/mouse focus and its
+        // character never receives a stray click/attack.
         TrackForegroundWindow();
-        return MA_ACTIVATE;
+        return MA_NOACTIVATE;
     case WM_MOUSEMOVE: {
+        if (g.dragging) {
+            POINT pt{};
+            if (GetCursorPos(&pt)) {
+                const int dx = pt.x - g.dragCursorStart.x;
+                const int dy = pt.y - g.dragCursorStart.y;
+                SetWindowPos(hwnd, nullptr, g.dragWinStart.left + dx, g.dragWinStart.top + dy,
+                             0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            return 0;
+        }
         const int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
         g.mouseInside = true;
         g.cursorX = x;
@@ -1668,6 +1693,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         TrackMouseEvent(&tme);
         return 0;
     }
+    case WM_CAPTURECHANGED:
+        g.dragging = false;
+        return 0;
     case WM_MOUSELEAVE:
         g.hoverId = H_NONE;
         g.hoverArg = 0;
@@ -1700,13 +1728,25 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
         }
-        // Any blank area drags the frameless window.
-        ReleaseCapture();
-        SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
-        RestorePreviousFocus();
+        // Any non-interactive area drags the frameless window without ever
+        // activating it (manual move loop, no HTCAPTION activation).
+        if (!g.dragging && GetCursorPos(&g.dragCursorStart) && GetWindowRect(hwnd, &g.dragWinStart)) {
+            g.dragging = true;
+            SetCapture(hwnd);
+        }
         return 0;
     }
     case WM_LBUTTONUP:
+        if (g.dragging) {
+            g.dragging = false;
+            ReleaseCapture();
+            RECT wr{};
+            if (GetWindowRect(hwnd, &wr)) {
+                g.cfg.posX = wr.left;
+                g.cfg.posY = wr.top;
+                SaveConfig();
+            }
+        }
         RestorePreviousFocus();
         return 0;
     case WM_EXITSIZEMOVE: {
@@ -1828,7 +1868,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     const UINT sysDpi = GetDpiForSystem() ? GetDpiForSystem() : 96;
     const int initW = MulDiv(WIN_W, static_cast<int>(sysDpi), 96);
     const int initH = MulDiv(ComputeLayout().totalH, static_cast<int>(sysDpi), 96);
-    HWND hwnd = CreateWindowExW(WS_EX_APPWINDOW | WS_EX_LAYERED, wc.lpszClassName,
+    HWND hwnd = CreateWindowExW(WS_EX_APPWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE, wc.lpszClassName,
                                 L"恶意不息职业测试版小地图",
                                 WS_POPUP, CW_USEDEFAULT, CW_USEDEFAULT, initW, initH,
                                 nullptr, nullptr, hInst, nullptr);
