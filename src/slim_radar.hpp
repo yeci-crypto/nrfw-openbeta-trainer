@@ -229,9 +229,12 @@ public:
             }
         } else if (showBackdrop && mapBitmap) {
             const float pxPerMeter = static_cast<float>(radius) / kRangeMeters;
+            // Interior/cave maps are smaller than the 120 m radar disc and carry a
+            // pure-black surround; paint the disc black so the texture's square
+            // edge blends into the background instead of showing a dark box.
             mapped = PaintTerrainBitmap(mapBitmap, mapW, mapH, mapScale, mapKey,
                                         cx - rect.left, cy - rect.top, radius,
-                                        u, v, pxPerMeter);
+                                        u, v, pxPerMeter, RGB(0, 0, 0));
             if (!mapped) {
                 mapCached_ = false;
                 EnsureBg(dc, w, h, dpi);
@@ -470,7 +473,8 @@ private:
 
     bool PaintTerrainBitmap(HBITMAP mapBitmap, int mapWidth, int mapHeight, float mapScale,
                             int mapKey, int cx, int cy, int radius,
-                            float u, float v, float pxPerMeter) {
+                            float u, float v, float pxPerMeter,
+                            COLORREF bgColor = kSlimMapBackdrop) {
         using namespace trainer::theme;
         if (!mapBitmap || mapWidth <= 0 || mapHeight <= 0) return false;
         const float side = pxPerMeter / mapScale;
@@ -497,7 +501,7 @@ private:
         bool ok = saved && SelectClipRgn(bgDc_, clip) != ERROR;
         DeleteObject(clip);
         if (ok) {
-            FillSolidRect(bgDc_, disc, kSlimMapBackdrop);
+            FillSolidRect(bgDc_, disc, bgColor);
             SetStretchBltMode(bgDc_, HALFTONE);
             SetBrushOrgEx(bgDc_, 0, 0, nullptr);
             const auto old = SelectObject(mapSrcDc_, mapBitmap);
