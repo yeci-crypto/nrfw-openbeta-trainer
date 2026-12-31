@@ -4681,6 +4681,20 @@ bool LoadGatherBaseline(uint32_t pid, std::unordered_map<uintptr_t, std::pair<in
     return ok;
 }
 
+// Only treat the saved value as the pristine baseline when the live value
+// matches it scaled by one of the gather multiplier presets (1, 3, 5, 8, 10).
+// This prevents an old baseline entry from being adopted merely because a new
+// scene reused the same address for a different loot provider.
+bool BaselineMatchesCurrent(int32_t bMin, int32_t bMax, int32_t curMin, int32_t curMax) {
+    static constexpr int32_t kMults[] = {1, 3, 5, 8, 10};
+    for (int32_t m : kMults) {
+        const int32_t smin = std::clamp(bMin * m, 1, 99);
+        const int32_t smax = std::clamp(bMax * m, 1, 99);
+        if (smin == curMin && smax == curMax) return true;
+    }
+    return false;
+}
+
 void SaveGatherBaseline(uint32_t pid, const std::vector<GatherBaselineEntry>& entries) {
     if (pid == 0 || entries.empty()) return;
     const std::wstring path = GatherBaselineFilePath();
@@ -12856,87 +12870,32 @@ struct TrainerEngine::Impl {
     }
 
 #ifdef NRFW_SLIM_BUILD
-    struct GatherRestorePage {
-        uintptr_t base = 0;
-        size_t begin = 0; // range in the sorted order vector
-        size_t end = 0;
-    };
-
     struct GatherRestoreJob {
         Impl* self = nullptr;
-        const std::vector<size_t>* order = nullptr;
-        const std::vector<GatherRestorePage>* pages = nullptr;
-        size_t begin = 0; // range in pages
+        size_t begin = 0; // range in gatherLootTargets
         size_t end = 0;
     };
 
+    // Restores each target with its own 8-byte write (same semantics as the
+    // original per-target loop) but across a few worker threads. Writing whole
+    // 4 KB pages back was faster but could clobber concurrent game writes to
+    // unrelated fields sharing the page, which risked hangs during map loads.
     static DWORD WINAPI GatherRestoreThreadProc(LPVOID param) {
         GatherRestoreJob* job = static_cast<GatherRestoreJob*>(param);
         Impl& s = *job->self;
         struct IntPair { int32_t minVal; int32_t maxVal; };
-        for (size_t gi = job->begin; gi < job->end; ++gi) {
-            const auto& pg = (*job->pages)[gi];
-            std::vector<uint8_t> page(4096);
-            if (!s.proc.ReadBytes(pg.base, page.data(), page.size())) {
-                // Page unreadable: fall back to individual target read/write.
-                for (size_t k = pg.begin; k < pg.end; ++k) {
-                    auto& tgt = s.gatherLootTargets[(*job->order)[k]];
-                    IntPair cur{};
-                    if (!s.proc.Read<IntPair>(tgt.amountAddr, cur)) continue;
-                    if ((cur.minVal == tgt.lastMin && cur.maxVal == tgt.lastMax) ||
-                        (cur.minVal == tgt.origMin && cur.maxVal == tgt.origMax)) {
-                        if (cur.minVal != tgt.origMin || cur.maxVal != tgt.origMax) {
-                            const IntPair orig{tgt.origMin, tgt.origMax};
-                            s.proc.Write<IntPair>(tgt.amountAddr, orig);
-                        }
-                        tgt.lastMin = tgt.origMin;
-                        tgt.lastMax = tgt.origMax;
-                    }
+        for (size_t i = job->begin; i < job->end; ++i) {
+            auto& tgt = s.gatherLootTargets[i];
+            IntPair cur{};
+            if (!s.proc.Read<IntPair>(tgt.amountAddr, cur)) continue;
+            if ((cur.minVal == tgt.lastMin && cur.maxVal == tgt.lastMax) ||
+                (cur.minVal == tgt.origMin && cur.maxVal == tgt.origMax)) {
+                if (cur.minVal != tgt.origMin || cur.maxVal != tgt.origMax) {
+                    const IntPair orig{tgt.origMin, tgt.origMax};
+                    s.proc.Write<IntPair>(tgt.amountAddr, orig);
                 }
-                continue;
-            }
-            std::vector<size_t> patched;
-            for (size_t k = pg.begin; k < pg.end; ++k) {
-                const size_t idx = (*job->order)[k];
-                auto& tgt = s.gatherLootTargets[idx];
-                const uintptr_t off = tgt.amountAddr - pg.base;
-                if (off + sizeof(IntPair) > page.size()) {
-                    // Target straddles a page boundary: restore individually.
-                    IntPair cur{};
-                    if (s.proc.Read<IntPair>(tgt.amountAddr, cur) &&
-                        ((cur.minVal == tgt.lastMin && cur.maxVal == tgt.lastMax) ||
-                         (cur.minVal == tgt.origMin && cur.maxVal == tgt.origMax))) {
-                        if (cur.minVal != tgt.origMin || cur.maxVal != tgt.origMax) {
-                            const IntPair orig{tgt.origMin, tgt.origMax};
-                            s.proc.Write<IntPair>(tgt.amountAddr, orig);
-                        }
-                        tgt.lastMin = tgt.origMin;
-                        tgt.lastMax = tgt.origMax;
-                    }
-                    continue;
-                }
-                IntPair cur{};
-                std::memcpy(&cur, page.data() + off, sizeof(IntPair));
-                if ((cur.minVal == tgt.lastMin && cur.maxVal == tgt.lastMax) ||
-                    (cur.minVal == tgt.origMin && cur.maxVal == tgt.origMax)) {
-                    if (cur.minVal != tgt.origMin || cur.maxVal != tgt.origMax) {
-                        const IntPair orig{tgt.origMin, tgt.origMax};
-                        std::memcpy(page.data() + off, &orig, sizeof(IntPair));
-                        patched.push_back(idx);
-                    }
-                    tgt.lastMin = tgt.origMin;
-                    tgt.lastMax = tgt.origMax;
-                }
-            }
-            if (!patched.empty()) {
-                if (!s.proc.WriteBytes(pg.base, page.data(), page.size())) {
-                    // Whole-page write refused: fall back to per-target writes.
-                    for (size_t idx : patched) {
-                        auto& tgt = s.gatherLootTargets[idx];
-                        const IntPair orig{tgt.origMin, tgt.origMax};
-                        s.proc.Write<IntPair>(tgt.amountAddr, orig);
-                    }
-                }
+                tgt.lastMin = tgt.origMin;
+                tgt.lastMax = tgt.origMax;
             }
         }
         return 0;
@@ -12952,60 +12911,29 @@ struct TrainerEngine::Impl {
             return;
         }
 #ifdef NRFW_SLIM_BUILD
-        // Each 8-byte WriteProcessMemory to the live game costs ~10 ms here
-        // (~10 s for ~900 targets). Targets cluster into a few dozen 4 KB pages,
-        // so read each page once, patch all target fields in the buffer, and
-        // write the page back once. Falls back to per-target writes on any
-        // page read/write failure.
         const size_t total = gatherLootTargets.size();
         if (total == 0) {
             gatherLootAppliedMult = 1;
             return;
         }
-        std::vector<size_t> order(total);
-        for (size_t i = 0; i < total; ++i) order[i] = i;
-        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-            return gatherLootTargets[a].amountAddr < gatherLootTargets[b].amountAddr;
-        });
-        std::vector<GatherRestorePage> pages;
-        pages.reserve(total / 4 + 1);
-        for (size_t k = 0; k < total; ++k) {
-            const uintptr_t base = gatherLootTargets[order[k]].amountAddr & ~uintptr_t(0xFFF);
-            if (pages.empty() || pages.back().base != base) {
-                GatherRestorePage pg{};
-                pg.base = base;
-                pg.begin = k;
-                pg.end = k + 1;
-                pages.push_back(pg);
-            } else {
-                pages.back().end = k + 1;
-            }
-        }
         constexpr size_t kWorkers = 12;
-        const size_t pageCount = pages.size();
-        if (pageCount >= 2) {
-            HANDLE threads[kWorkers]{};
-            GatherRestoreJob jobs[kWorkers]{};
-            size_t doneUntil = 0;
-            for (size_t w = 0; w < kWorkers && doneUntil < pageCount; ++w) {
-                const size_t begin = doneUntil;
-                doneUntil = (w + 1 == kWorkers) ? pageCount : (pageCount * (w + 1)) / kWorkers;
-                if (begin >= doneUntil) break;
-                jobs[w] = {this, &order, &pages, begin, doneUntil};
-                threads[w] = CreateThread(nullptr, 0, &GatherRestoreThreadProc, &jobs[w], 0, nullptr);
-                if (!threads[w]) {
-                    GatherRestoreThreadProc(&jobs[w]);
-                }
+        const size_t workerCount = std::min(kWorkers, total);
+        HANDLE threads[kWorkers]{};
+        GatherRestoreJob jobs[kWorkers]{};
+        size_t doneUntil = 0;
+        for (size_t w = 0; w < workerCount; ++w) {
+            const size_t begin = doneUntil;
+            doneUntil = (w + 1 == workerCount) ? total : (total * (w + 1)) / workerCount;
+            if (begin >= doneUntil) break;
+            jobs[w] = {this, begin, doneUntil};
+            threads[w] = CreateThread(nullptr, 0, &GatherRestoreThreadProc, &jobs[w], 0, nullptr);
+            if (!threads[w]) GatherRestoreThreadProc(&jobs[w]);
+        }
+        for (size_t w = 0; w < workerCount; ++w) {
+            if (threads[w]) {
+                WaitForSingleObject(threads[w], 15000);
+                CloseHandle(threads[w]);
             }
-            for (size_t w = 0; w < kWorkers; ++w) {
-                if (threads[w]) {
-                    WaitForSingleObject(threads[w], INFINITE);
-                    CloseHandle(threads[w]);
-                }
-            }
-        } else {
-            GatherRestoreJob job{this, &order, &pages, 0, pageCount};
-            GatherRestoreThreadProc(&job);
         }
 #else
         // Upstream behaviour: restore each target individually.
@@ -13138,7 +13066,8 @@ struct TrainerEngine::Impl {
                         if (itBase != savedBaseline.end()) {
                             const int32_t bMin = itBase->second.first;
                             const int32_t bMax = itBase->second.second;
-                            if (bMin <= amt.minVal && bMax <= amt.maxVal && amt.minVal <= 99 && amt.maxVal <= 99) {
+                            if (amt.minVal <= 99 && amt.maxVal <= 99 &&
+                                BaselineMatchesCurrent(bMin, bMax, amt.minVal, amt.maxVal)) {
                                 origMin = bMin;
                                 origMax = bMax;
                             }

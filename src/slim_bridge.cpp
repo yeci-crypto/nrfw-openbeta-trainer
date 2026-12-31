@@ -827,7 +827,11 @@ void ReadOverlayState(const ProcessMemory& proc, const Il2CppResolver& il2cpp,
     out.cinematicPlaying = r.ReadCinematicPlaying(proc, il2cpp, world);
     out.loadingScreen = r.ReadLoadingScreenActive(proc, il2cpp, world);
     const ULONGLONG nowMs = GetTickCount64();
-    if (r.lastMapMarkerScanMs == 0 || nowMs - r.lastMapMarkerScanMs >= 900) {
+    // Skip the heavy ECS scans while the game is loading a new area: the
+    // overlay is hidden then, and avoiding thousands of cross-process reads
+    // during scene teardown keeps the tool out of the game's way.
+    if (!out.loadingScreen &&
+        (r.lastMapMarkerScanMs == 0 || nowMs - r.lastMapMarkerScanMs >= 900)) {
         r.lastMapMarkerScanMs = nowMs;
         r.RefreshMapMarkers(proc, il2cpp);
         r.RefreshQuantumChests(proc, il2cpp, world);
