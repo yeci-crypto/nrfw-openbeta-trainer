@@ -1500,12 +1500,16 @@ void TrackForegroundWindow() {
     if (IsWindow(fg)) g.prevForeground = fg;
 }
 
-// The overlay is created with WS_EX_NOACTIVATE and returns MA_NOACTIVATE from
-// WM_MOUSEACTIVATE, so clicking it never takes foreground away from the game
-// in the first place. This WinAPI fallback only runs if the overlay somehow
-// became foreground (e.g. a future activation path): it hands focus back to
-// the previous app with AttachThreadInput + SetForegroundWindow, never by
-// synthesizing mouse input (which would make the game attack).
+// Clicking the overlay activates it for the duration of the click (so the
+// game, while inactive, never sees the mouse down/up through raw input or key
+// polling — that was what triggered character attacks). Focus is handed back
+// only after WM_LBUTTONUP plus a short delay, the same mechanism that closing
+// the foreground simulator window works reliably. Restore uses WinAPI
+// (AttachThreadInput + SetForegroundWindow), never synthesized mouse input.
+void ScheduleRestoreFocus() {
+    if (g.hwnd) SetTimer(g.hwnd, 3, 70, nullptr);
+}
+
 void RestorePreviousFocus() {
     if (!g.prevForeground || !IsWindow(g.prevForeground)) return;
     if (GetForegroundWindow() != g.hwnd) return; // already back on the game/other app
@@ -1529,6 +1533,8 @@ void RestorePreviousFocus() {
     }
     if (attachPrev) AttachThreadInput(curThread, prevThread, FALSE);
     if (attachFg) AttachThreadInput(curThread, fgThread, FALSE);
+    slim::diag::Log(L"UI", L"restore focus prev=%p fg=%p ok=%d", g.prevForeground,
+                    GetForegroundWindow(), GetForegroundWindow() == g.prevForeground ? 1 : 0);
 }
 
 // Hides the whole overlay while any in-game player menu (inventory, map, trade,
@@ -1602,6 +1608,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TIMER: {
         slim::AutoUpdateRequestCheck();
         TrackForegroundWindow();
+        if (wp == 3) {
+            KillTimer(hwnd, 3);
+            RestorePreviousFocus();
+            return 0;
+        }
         if (wp == 2) {
             KillTimer(hwnd, 2);
             slim::PrewarmSimulator(g.inst);
@@ -1675,10 +1686,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_ERASEBKGND:
         return 1;
     case WM_MOUSEACTIVATE:
-        // Never activate on click: the game keeps keyboard/mouse focus and its
-        // character never receives a stray click/attack.
+        // Take foreground for the duration of the click so the game (now
+        // inactive) does not receive the click via raw input / polling; focus
+        // is returned after WM_LBUTTONUP + 70 ms (see ScheduleRestoreFocus).
         TrackForegroundWindow();
-        return MA_NOACTIVATE;
+        return MA_ACTIVATE;
     case WM_MOUSEMOVE: {
         if (g.dragging) {
             POINT pt{};
@@ -1729,10 +1741,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         const int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
         for (auto it = g.hits.rbegin(); it != g.hits.rend(); ++it) {
             if (x >= it->rc.left && x < it->rc.right && y >= it->rc.top && y < it->rc.bottom) {
-                if (!it->enabled) { RestorePreviousFocus(); return 0; }
+                if (!it->enabled) return 0; // focus returns after WM_LBUTTONUP
                 Activate(it->id, it->arg);
-                RestorePreviousFocus();
-                return 0;
+                return 0; // focus returns after WM_LBUTTONUP + 70 ms
             }
         }
         // Any non-interactive area drags the frameless window without ever
@@ -1754,7 +1765,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 SaveConfig();
             }
         }
-        RestorePreviousFocus();
+        ScheduleRestoreFocus();
         return 0;
     case WM_EXITSIZEMOVE: {
         RECT wr{};
@@ -1763,7 +1774,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g.cfg.posY = wr.top;
             SaveConfig();
         }
-        RestorePreviousFocus();
+        ScheduleRestoreFocus();
         return 0;
     }
     case WM_SIZE:
@@ -1782,6 +1793,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_DESTROY:
         KillTimer(hwnd, 1);
+        KillTimer(hwnd, 3);
         if (g.engine) {
             g.engine->SetShortcutsScanEnabled(false);
             g.engine->RequestStop();
@@ -1875,7 +1887,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     const UINT sysDpi = GetDpiForSystem() ? GetDpiForSystem() : 96;
     const int initW = MulDiv(WIN_W, static_cast<int>(sysDpi), 96);
     const int initH = MulDiv(ComputeLayout().totalH, static_cast<int>(sysDpi), 96);
-    HWND hwnd = CreateWindowExW(WS_EX_APPWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE, wc.lpszClassName,
+    HWND hwnd = CreateWindowExW(WS_EX_APPWINDOW | WS_EX_LAYERED, wc.lpszClassName,
                                 L"恶意不息职业测试版小地图",
                                 WS_POPUP, CW_USEDEFAULT, CW_USEDEFAULT, initW, initH,
                                 nullptr, nullptr, hInst, nullptr);
