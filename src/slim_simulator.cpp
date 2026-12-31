@@ -482,9 +482,9 @@ void RestoreSimulatorForeground() {
     const HWND prev = g_simPrevForeground;
     g_simPrevForeground = nullptr;
     if (!prev || !IsWindow(prev)) return;
-    const HWND fg = GetForegroundWindow();
-    if (fg == prev) return;
+    if (GetForegroundWindow() == prev) return;
     if (IsIconic(prev)) ShowWindow(prev, SW_RESTORE);
+    const HWND fg = GetForegroundWindow();
     const DWORD fgThread = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
     const DWORD prevThread = GetWindowThreadProcessId(prev, nullptr);
     const DWORD curThread = GetCurrentThreadId();
@@ -494,8 +494,17 @@ void RestoreSimulatorForeground() {
                     AttachThreadInput(curThread, prevThread, TRUE) != FALSE;
     BringWindowToTop(prev);
     SetForegroundWindow(prev);
+    if (GetForegroundWindow() != prev) {
+        using SwitchFn = void(WINAPI*)(HWND, BOOL);
+        HMODULE user32 = GetModuleHandleW(L"user32.dll");
+        auto sw = user32 ? reinterpret_cast<SwitchFn>(
+            reinterpret_cast<void*>(GetProcAddress(user32, "SwitchToThisWindow"))) : nullptr;
+        if (sw) sw(prev, TRUE);
+    }
     if (a2) AttachThreadInput(curThread, prevThread, FALSE);
     if (a1) AttachThreadInput(curThread, fgThread, FALSE);
+    diag::Log(L"SIM", L"focus restore prev=%p fg=%p ok=%d", prev, GetForegroundWindow(),
+              GetForegroundWindow() == prev ? 1 : 0);
 }
 
 void ApplyBounds() {
@@ -901,9 +910,23 @@ LRESULT CALLBACK SimWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         break;
     }
+    case WM_ACTIVATE: {
+        if (LOWORD(wp) == WA_INACTIVE) {
+            const HWND next = reinterpret_cast<HWND>(lp);
+            if (next && next != hwnd && IsWindow(next)) {
+                DWORD pid = 0;
+                GetWindowThreadProcessId(next, &pid);
+                if (pid != GetCurrentProcessId()) g_simPrevForeground = next;
+            }
+        }
+        return 0;
+    }
     case WM_CLOSE:
-        DestroyWindow(hwnd);
+        // Restore focus while the simulator is still the foreground window (the
+        // process is therefore allowed to call SetForegroundWindow); restoring
+        // after DestroyWindow can be rejected by the foreground lock.
         RestoreSimulatorForeground();
+        DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY:
         ReleaseWebView();
@@ -1124,8 +1147,8 @@ void ShutdownSimulator() {
         g_onlineThread = nullptr;
     }
     if (g_simHwnd && IsWindow(g_simHwnd)) {
-        DestroyWindow(g_simHwnd);
         RestoreSimulatorForeground();
+        DestroyWindow(g_simHwnd);
     }
     g_simHwnd = nullptr;
     ReleaseWebView();

@@ -1520,6 +1520,13 @@ void RestorePreviousFocus() {
                             AttachThreadInput(curThread, prevThread, TRUE) != FALSE;
     BringWindowToTop(g.prevForeground);
     SetForegroundWindow(g.prevForeground);
+    if (GetForegroundWindow() != g.prevForeground) {
+        using SwitchFn = void(WINAPI*)(HWND, BOOL);
+        HMODULE user32 = GetModuleHandleW(L"user32.dll");
+        auto sw = user32 ? reinterpret_cast<SwitchFn>(
+            reinterpret_cast<void*>(GetProcAddress(user32, "SwitchToThisWindow"))) : nullptr;
+        if (sw) sw(g.prevForeground, TRUE);
+    }
     if (attachPrev) AttachThreadInput(curThread, prevThread, FALSE);
     if (attachFg) AttachThreadInput(curThread, fgThread, FALSE);
 }
