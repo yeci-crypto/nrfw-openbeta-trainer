@@ -828,7 +828,7 @@ void DrawMapCfgPanel(HDC dc, const RECT& c) {
         {G::ChestUnlooted, G::ChestLooted});
     row(L"商人", g.cfg.mmVendor, H_MM_VENDOR, {G::Vendor});
     row(L"芬利", true, -1, {G::FinleyActive, G::FinleyTrapped});
-    row(L"任务NPC", g.cfg.mmNpc, H_MM_NPC, {G::QuestNpc});
+    row(L"任务给予者", g.cfg.mmNpc, H_MM_NPC, {G::QuestNpc});
     row(L"任务目标", g.cfg.mmQuest, H_MM_QUEST, {G::QuestTarget});
     row(L"任务区域", g.cfg.mmArea, H_MM_AREA, {G::QuestArea});
     row(L"玩家", true, -1, {G::Player});

@@ -23,13 +23,15 @@
 
 namespace nrfw::slim {
 
-// Canonical encoding: shape = category, fill = state, color = semantic domain.
+// Canonical encoding: shape = category, fill = state, color = subtype.
 //   Shortcut  : diamond, cyan-green domain (solid=closed, hollow=open, hollow+core=reusable, silver+slash=locked)
-//   Chest     : square, azure blue (solid=unlooted, hollow=looted)
-//   Vendor    : square, warm gold
+//   Chest     : ALL chests are squares; each chest type has its own color and fill
+//               shows opened state (solid=unopened, hollow=opened/looted).
+//               Portal chest: azure blue.
+//   Vendor    : circle, warm gold (NPC=circle, color distinguishes subtype)
+//   Quest NPC : circle, soft violet (quest giver)
+//   Quest     : circle, hot magenta (quest target)
 //   Finley    : five-point star, bright yellow (solid=active, hollow+red dot=trapped)
-//   Quest NPC : circle, pale magenta (task domain)
-//   Quest     : triangle, magenta (task domain)
 //   Area      : hatched circle, magenta (task domain)
 //   Player    : arrow, orange-red
 constexpr COLORREF kSlimMarkerClosed = RGB(0x2E, 0xD8, 0xFF); // bright cyan - closed shortcut
@@ -40,8 +42,8 @@ constexpr COLORREF kSlimMarkerRim    = RGB(0x0A, 0x0C, 0x10); // dark rim for se
 constexpr COLORREF kSlimMarkerCore   = RGB(0xFF, 0xFF, 0xFF); // white core for closed diamond
 constexpr COLORREF kSlimPlayerArrow  = RGB(0xFF, 0x5A, 0x1F); // accent orange-red player arrow
 constexpr COLORREF kSlimVendorMarker = RGB(0xFF, 0xB4, 0x2E); // warm gold square - vendor
-constexpr COLORREF kSlimNpcMarker    = RGB(0xFF, 0x9B, 0xE8); // pale magenta circle - quest/activity NPC
-constexpr COLORREF kSlimQuestMarker  = RGB(0xFF, 0x6A, 0xD8); // magenta triangle - quest target
+constexpr COLORREF kSlimNpcMarker    = RGB(0xC7, 0xA6, 0xFF); // soft violet circle - quest giver NPC
+constexpr COLORREF kSlimQuestMarker  = RGB(0xFF, 0x4F, 0xB8); // hot magenta circle - quest target
 constexpr COLORREF kSlimAreaMarker   = RGB(0xFF, 0x7A, 0xD6); // magenta hatch/outline - quest area
 constexpr COLORREF kSlimChestMarker  = RGB(0x3D, 0xB8, 0xFF); // azure blue square - portal chest
 constexpr COLORREF kSlimFinleyStar   = RGB(0xFF, 0xE2, 0x3D); // bright yellow star - Finley NPC (not configurable)
@@ -112,7 +114,7 @@ public:
             DrawHollowSquare(dc, cx, cy, r, C(kSlimChestMarker), sw);
             break;
         case SlimMarkerGlyph::Vendor:
-            DrawShapeMarker(dc, cx, cy, r, BasicShape::Square, C(kSlimVendorMarker), core);
+            DrawShapeMarker(dc, cx, cy, r, BasicShape::Circle, C(kSlimVendorMarker), core);
             break;
         case SlimMarkerGlyph::FinleyActive:
             DrawStar(dc, cx, cy, r, C(kSlimFinleyStar), false);
@@ -125,7 +127,7 @@ public:
             DrawShapeMarker(dc, cx, cy, r, BasicShape::Circle, C(kSlimNpcMarker), core);
             break;
         case SlimMarkerGlyph::QuestTarget:
-            DrawShapeMarker(dc, cx, cy, r, BasicShape::Triangle, C(kSlimQuestMarker), core);
+            DrawShapeMarker(dc, cx, cy, r, BasicShape::Circle, C(kSlimQuestMarker), core);
             break;
         case SlimMarkerGlyph::QuestArea:
             DrawHatchCircle(dc, cx, cy, r, C(kSlimAreaMarker));
@@ -279,8 +281,8 @@ public:
             }
         }
 
-        // Vendors (gold square), quest/activity NPCs (yellow circle) and quest targets
-        // (magenta diamond). Distinct shapes/colors from the cool-tone shortcut markers.
+        // All NPCs are circles; color distinguishes vendor (gold), quest giver (soft
+        // violet) and quest target (hot magenta). Chests are always squares.
         if (snap.inWorld && snap.slim.mapMarkers && poseValid_) {
             for (const auto& mk : *snap.slim.mapMarkers) {
                 if (mk.kind == MapMarkerKind::Area || mk.kind == MapMarkerKind::Unknown) continue;
