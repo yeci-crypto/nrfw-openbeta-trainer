@@ -214,7 +214,6 @@ struct App {
 };
 
 App g;
-ULONGLONG g_restoreNotBefore = 0; // wait for mouse release + settle before focus restore
 
 int S(int v) { return MulDiv(v, static_cast<int>(g.dpi), 96); }
 RECT Sc(int l, int t, int r, int b) { return RECT{S(l), S(t), S(r), S(b)}; }
@@ -1510,44 +1509,69 @@ void TrackForegroundWindow() {
     if (IsWindow(fg)) g.prevForeground = fg;
 }
 
-// Clicking the overlay activates it (the original pre-5fbf39f behaviour: the
-// game is inactive while the click is delivered, so it does not treat it as an
-// attack). The focus hand-back is postponed until the physical left button has
-// been released AND a settle delay has elapsed, so the game never observes a
-// held button or a click still in flight on the activation frame.
-constexpr ULONGLONG kRestoreSettleMs = 220;
-void ScheduleRestoreFocus() {
-    if (!g.hwnd) return;
-    g_restoreNotBefore = GetTickCount64() + kRestoreSettleMs;
-    SetTimer(g.hwnd, 3, 40, nullptr);
+// Restores focus by synthesizing a left click on the previous external window
+// (normally the game), reproducing exactly what the user does manually and has
+// verified to be safe: the game treats the click that activates its window as
+// an activation click and discards it, whereas programmatic SetForegroundWindow
+// activates the game without any click and was observed to trigger an attack.
+// The real cursor position is saved and put back right after the click.
+bool ClickWindowForActivation(HWND target) {
+    if (!target || !IsWindow(target) || !IsWindowVisible(target)) return false;
+    RECT wr{};
+    if (!GetWindowRect(target, &wr)) return false;
+    const int w = static_cast<int>(wr.right - wr.left);
+    const int h = static_cast<int>(wr.bottom - wr.top);
+    if (w < 40 || h < 40) return false;
+    POINT pick{};
+    bool found = false;
+    // 5x5 grid inside the window; choose the first point not covered by our own
+    // overlay/simulator so the click really lands on the target window.
+    for (int gy = 1; gy <= 3 && !found; ++gy) {
+        for (int gx = 1; gx <= 3 && !found; ++gx) {
+            POINT pt{wr.left + w * gx / 4, wr.top + h * gy / 4};
+            const HWND under = WindowFromPoint(pt);
+            if (under == target || (under && IsChild(target, under))) {
+                pick = pt;
+                found = true;
+            }
+        }
+    }
+    if (!found) return false;
+    POINT orig{};
+    GetCursorPos(&orig);
+    SetCursorPos(pick.x, pick.y);
+    // Brief settle so the synthesized moves are not coalesced with stale state.
+    INPUT in{};
+    in.type = INPUT_MOUSE;
+    in.mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+    SendInput(1, &in, sizeof(in));
+    Sleep(40);
+    in.mi.dwFlags = MOUSEEVENTF_LEFTUP;
+    SendInput(1, &in, sizeof(in));
+    Sleep(40);
+    SetCursorPos(orig.x, orig.y);
+    slim::diag::Log(L"UI", L"focus restore click target=%p at=(%ld,%ld) fg=%p", target,
+                    pick.x, pick.y, GetForegroundWindow());
+    return true;
 }
 
 void RestorePreviousFocus() {
     if (!g.prevForeground || !IsWindow(g.prevForeground)) return;
     if (GetForegroundWindow() != g.hwnd) return; // already back on the game/other app
     if (IsIconic(g.prevForeground)) ShowWindow(g.prevForeground, SW_RESTORE);
-    const HWND fg = GetForegroundWindow();
-    const DWORD fgThread = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
-    const DWORD prevThread = GetWindowThreadProcessId(g.prevForeground, nullptr);
-    const DWORD curThread = GetCurrentThreadId();
-    const bool attachFg = fgThread != 0 && fgThread != curThread &&
-                          AttachThreadInput(curThread, fgThread, TRUE) != FALSE;
-    const bool attachPrev = prevThread != 0 && prevThread != curThread && prevThread != fgThread &&
-                            AttachThreadInput(curThread, prevThread, TRUE) != FALSE;
-    BringWindowToTop(g.prevForeground);
-    SetForegroundWindow(g.prevForeground);
-    if (GetForegroundWindow() != g.prevForeground) {
-        using SwitchFn = void(WINAPI*)(HWND, BOOL);
-        HMODULE user32 = GetModuleHandleW(L"user32.dll");
-        auto sw = user32 ? reinterpret_cast<SwitchFn>(
-            reinterpret_cast<void*>(GetProcAddress(user32, "SwitchToThisWindow"))) : nullptr;
-        if (sw) sw(g.prevForeground, TRUE);
+    const ULONGLONG t0 = GetTickCount64();
+    bool clicked = ClickWindowForActivation(g.prevForeground);
+    if (!clicked && GetForegroundWindow() != g.prevForeground) {
+        // Fallback when no uncovered point on the target window was found.
+        BringWindowToTop(g.prevForeground);
+        SetForegroundWindow(g.prevForeground);
+        clicked = GetForegroundWindow() == g.prevForeground;
     }
-    if (attachPrev) AttachThreadInput(curThread, prevThread, FALSE);
-    if (attachFg) AttachThreadInput(curThread, fgThread, FALSE);
-    slim::diag::Log(L"UI", L"restore focus prev=%p fg=%p ok=%d lbtn=%d", g.prevForeground,
-                    GetForegroundWindow(), GetForegroundWindow() == g.prevForeground ? 1 : 0,
-                    (GetAsyncKeyState(VK_LBUTTON) & 0x8000) ? 1 : 0);
+    const ULONGLONG dt = GetTickCount64() - t0;
+    slim::diag::Log(L"UI", L"restore focus prev=%p fg=%p ok=%d click=%d lbtn=%d ms=%llu",
+                    g.prevForeground, GetForegroundWindow(),
+                    GetForegroundWindow() == g.prevForeground ? 1 : 0, clicked ? 1 : 0,
+                    (GetAsyncKeyState(VK_LBUTTON) & 0x8000) ? 1 : 0, (unsigned long long)dt);
 }
 
 // Hides the whole overlay while any in-game player menu (inventory, map, trade,
@@ -1622,13 +1646,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TIMER: {
         slim::AutoUpdateRequestCheck();
         TrackForegroundWindow();
-        if (wp == 3) {
-            const bool physicallyDown = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
-            if (physicallyDown || GetTickCount64() < g_restoreNotBefore) return 0; // keep polling
-            KillTimer(hwnd, 3);
-            RestorePreviousFocus();
-            return 0;
-        }
         if (wp == 2) {
             KillTimer(hwnd, 2);
             slim::PrewarmSimulator(g.inst);
@@ -1756,9 +1773,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         const int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
         for (auto it = g.hits.rbegin(); it != g.hits.rend(); ++it) {
             if (x >= it->rc.left && x < it->rc.right && y >= it->rc.top && y < it->rc.bottom) {
-                if (!it->enabled) return 0; // focus returns after release + settle delay
+                if (!it->enabled) return 0; // focus returns by simulated click at the end of the button event
                 Activate(it->id, it->arg);
-                return 0; // focus returns after release + settle delay
+                return 0; // focus returns by simulated click at the end of the button event
             }
         }
         // Any non-interactive area drags the frameless window without ever
@@ -1780,7 +1797,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 SaveConfig();
             }
         }
-        ScheduleRestoreFocus();
+        // Button click / drag finished: return focus to the previous window by
+        // synthesizing a left click on it (manual-clicks are verified safe).
+        RestorePreviousFocus();
         return 0;
     case WM_EXITSIZEMOVE: {
         RECT wr{};
@@ -1789,7 +1808,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g.cfg.posY = wr.top;
             SaveConfig();
         }
-        ScheduleRestoreFocus();
+        RestorePreviousFocus();
         return 0;
     }
     case WM_SIZE:

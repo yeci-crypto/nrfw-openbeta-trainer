@@ -497,14 +497,10 @@ void RestoreSimulatorForeground() {
     }
     if (GetForegroundWindow() == prev) return;
     if (IsIconic(prev)) ShowWindow(prev, SW_RESTORE);
-    const HWND fg = GetForegroundWindow();
-    const DWORD fgThread = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
-    const DWORD prevThread = GetWindowThreadProcessId(prev, nullptr);
-    const DWORD curThread = GetCurrentThreadId();
-    const bool a1 = fgThread != 0 && fgThread != curThread &&
-                    AttachThreadInput(curThread, fgThread, TRUE) != FALSE;
-    const bool a2 = prevThread != 0 && prevThread != curThread && prevThread != fgThread &&
-                    AttachThreadInput(curThread, prevThread, TRUE) != FALSE;
+    // No AttachThreadInput: attaching input queues while the game regains focus
+    // lets it observe this process's mouse state and triggers an attack. This
+    // process is the foreground process (simulator window is active), so plain
+    // SetForegroundWindow is permitted.
     g_simRestoring = true;
     BringWindowToTop(prev);
     SetForegroundWindow(prev);
@@ -515,8 +511,6 @@ void RestoreSimulatorForeground() {
             reinterpret_cast<void*>(GetProcAddress(user32, "SwitchToThisWindow"))) : nullptr;
         if (sw) sw(prev, TRUE);
     }
-    if (a2) AttachThreadInput(curThread, prevThread, FALSE);
-    if (a1) AttachThreadInput(curThread, fgThread, FALSE);
     g_simRestoring = false;
     diag::Log(L"SIM", L"focus restore prev=%p fg=%p ok=%d", prev, GetForegroundWindow(),
               GetForegroundWindow() == prev ? 1 : 0);
