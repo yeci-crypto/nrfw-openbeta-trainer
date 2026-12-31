@@ -1509,71 +1509,6 @@ void TrackForegroundWindow() {
     if (IsWindow(fg)) g.prevForeground = fg;
 }
 
-// Restores focus by synthesizing a left click on the previous external window
-// (normally the game), reproducing exactly what the user does manually and has
-// verified to be safe: the game treats the click that activates its window as
-// an activation click and discards it, whereas programmatic SetForegroundWindow
-// activates the game without any click and was observed to trigger an attack.
-// The real cursor position is saved and put back right after the click.
-bool ClickWindowForActivation(HWND target) {
-    if (!target || !IsWindow(target) || !IsWindowVisible(target)) return false;
-    RECT wr{};
-    if (!GetWindowRect(target, &wr)) return false;
-    const int w = static_cast<int>(wr.right - wr.left);
-    const int h = static_cast<int>(wr.bottom - wr.top);
-    if (w < 40 || h < 40) return false;
-    POINT pick{};
-    bool found = false;
-    // 5x5 grid inside the window; choose the first point not covered by our own
-    // overlay/simulator so the click really lands on the target window.
-    for (int gy = 1; gy <= 3 && !found; ++gy) {
-        for (int gx = 1; gx <= 3 && !found; ++gx) {
-            POINT pt{wr.left + w * gx / 4, wr.top + h * gy / 4};
-            const HWND under = WindowFromPoint(pt);
-            if (under == target || (under && IsChild(target, under))) {
-                pick = pt;
-                found = true;
-            }
-        }
-    }
-    if (!found) return false;
-    POINT orig{};
-    GetCursorPos(&orig);
-    SetCursorPos(pick.x, pick.y);
-    // Brief settle so the synthesized moves are not coalesced with stale state.
-    INPUT in{};
-    in.type = INPUT_MOUSE;
-    in.mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
-    SendInput(1, &in, sizeof(in));
-    Sleep(40);
-    in.mi.dwFlags = MOUSEEVENTF_LEFTUP;
-    SendInput(1, &in, sizeof(in));
-    Sleep(40);
-    SetCursorPos(orig.x, orig.y);
-    slim::diag::Log(L"UI", L"focus restore click target=%p at=(%ld,%ld) fg=%p", target,
-                    pick.x, pick.y, GetForegroundWindow());
-    return true;
-}
-
-void RestorePreviousFocus() {
-    if (!g.prevForeground || !IsWindow(g.prevForeground)) return;
-    if (GetForegroundWindow() != g.hwnd) return; // already back on the game/other app
-    if (IsIconic(g.prevForeground)) ShowWindow(g.prevForeground, SW_RESTORE);
-    const ULONGLONG t0 = GetTickCount64();
-    bool clicked = ClickWindowForActivation(g.prevForeground);
-    if (!clicked && GetForegroundWindow() != g.prevForeground) {
-        // Fallback when no uncovered point on the target window was found.
-        BringWindowToTop(g.prevForeground);
-        SetForegroundWindow(g.prevForeground);
-        clicked = GetForegroundWindow() == g.prevForeground;
-    }
-    const ULONGLONG dt = GetTickCount64() - t0;
-    slim::diag::Log(L"UI", L"restore focus prev=%p fg=%p ok=%d click=%d lbtn=%d ms=%llu",
-                    g.prevForeground, GetForegroundWindow(),
-                    GetForegroundWindow() == g.prevForeground ? 1 : 0, clicked ? 1 : 0,
-                    (GetAsyncKeyState(VK_LBUTTON) & 0x8000) ? 1 : 0, (unsigned long long)dt);
-}
-
 // Hides the whole overlay while any in-game player menu (inventory, map, trade,
 // vendor, enchant, repair, crafting...), cinematic or loading screen is active;
 // restores it when the game returns to normal gameplay.
@@ -1773,9 +1708,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         const int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
         for (auto it = g.hits.rbegin(); it != g.hits.rend(); ++it) {
             if (x >= it->rc.left && x < it->rc.right && y >= it->rc.top && y < it->rc.bottom) {
-                if (!it->enabled) return 0; // focus returns by simulated click at the end of the button event
+                if (!it->enabled) return 0; // focus stays on the overlay until the user clicks the game
                 Activate(it->id, it->arg);
-                return 0; // focus returns by simulated click at the end of the button event
+                return 0; // focus stays on the overlay until the user clicks the game
             }
         }
         // Any non-interactive area drags the frameless window without ever
@@ -1797,9 +1732,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 SaveConfig();
             }
         }
-        // Button click / drag finished: return focus to the previous window by
-        // synthesizing a left click on it (manual-clicks are verified safe).
-        RestorePreviousFocus();
+        // Focus is intentionally left on the overlay: the user returns to the
+        // game with a normal click on the game window (verified not to trigger
+        // an attack). Any programmatic or simulated activation while the click
+        // is still recent was observed to make the character attack.
         return 0;
     case WM_EXITSIZEMOVE: {
         RECT wr{};
@@ -1808,7 +1744,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g.cfg.posY = wr.top;
             SaveConfig();
         }
-        RestorePreviousFocus();
         return 0;
     }
     case WM_SIZE:
