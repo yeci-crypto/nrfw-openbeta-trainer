@@ -115,8 +115,8 @@ enum HitId : int {
     H_LIST,      // 6 o'clock: shortcut message list panel
     H_SETTINGS,  // 7 o'clock: settings panel
     H_CLOSE,     // 4 o'clock: close
-    H_ZOOM_IN,   // 9 o'clock: zoom in (smaller range)
-    H_ZOOM_OUT,  // 10 o'clock: zoom out (larger range)
+    H_ZOOM_IN,   // 11 o'clock: zoom in (smaller range)
+    H_ZOOM_OUT,  // 1 o'clock: zoom out (larger range)
     H_SIMULATOR, // 8 o'clock: built-in loadout simulator window
     H_MM_SHORTCUTS,
     H_MM_VENDOR,
@@ -533,8 +533,8 @@ Layout ComputeLayout() {
     // Five circular buttons ride the minimap circle: close(4), minimap config(5),
     // list(6), settings(7), built-in loadout simulator(8).
     L.closeBtn = RimButtonRect(4);
-    L.zoomInBtn = RimButtonRect(9);
-    L.zoomOutBtn = RimButtonRect(10);
+    L.zoomInBtn = RimButtonRect(11);
+    L.zoomOutBtn = RimButtonRect(1);
     L.cfgBtn = RimButtonRect(5);
     L.listBtn = RimButtonRect(6);
     L.settingsBtn = RimButtonRect(7);
@@ -1051,7 +1051,7 @@ void DrawMinimapUi(HDC dc, const Layout& L) {
         DrawCloseIcon(dc, cx, cy, hov ? iconHover : iconCol, S(4));
         AddHit(H_CLOSE, L.closeBtn, 0, true);
     }
-    // 9 o'clock: zoom in (narrower range).
+    // 11 o'clock: zoom in (narrower range).
     {
         const bool hov = IsHover(H_ZOOM_IN, 0);
         const bool can = g.cfg.zoom > 0;
@@ -1060,7 +1060,7 @@ void DrawMinimapUi(HDC dc, const Layout& L) {
         DrawZoomIcon(dc, cx, cy, can ? (hov ? iconHover : iconCol) : kCtlTextOff, true);
         AddHit(H_ZOOM_IN, L.zoomInBtn, 0, can);
     }
-    // 10 o'clock: zoom out (wider range).
+    // 1 o'clock: zoom out (wider range).
     {
         const bool hov = IsHover(H_ZOOM_OUT, 0);
         const bool can = g.cfg.zoom < slim::kMapRangeCount - 1;
