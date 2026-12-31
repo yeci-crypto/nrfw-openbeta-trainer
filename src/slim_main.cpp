@@ -214,8 +214,7 @@ struct App {
 };
 
 App g;
-HHOOK g_mouseHook = nullptr;
-bool g_hookLeftDown = false;
+ULONGLONG g_restoreNotBefore = 0; // wait for mouse release + settle before focus restore
 
 int S(int v) { return MulDiv(v, static_cast<int>(g.dpi), 96); }
 RECT Sc(int l, int t, int r, int b) { return RECT{S(l), S(t), S(r), S(b)}; }
@@ -1511,14 +1510,16 @@ void TrackForegroundWindow() {
     if (IsWindow(fg)) g.prevForeground = fg;
 }
 
-// Clicking the overlay activates it for the duration of the click (so the
-// game, while inactive, never sees the mouse down/up through raw input or key
-// polling — that was what triggered character attacks). Focus is handed back
-// only after WM_LBUTTONUP plus a short delay, the same mechanism that closing
-// the foreground simulator window works reliably. Restore uses WinAPI
-// (AttachThreadInput + SetForegroundWindow), never synthesized mouse input.
+// Clicking the overlay activates it (the original pre-5fbf39f behaviour: the
+// game is inactive while the click is delivered, so it does not treat it as an
+// attack). The focus hand-back is postponed until the physical left button has
+// been released AND a settle delay has elapsed, so the game never observes a
+// held button or a click still in flight on the activation frame.
+constexpr ULONGLONG kRestoreSettleMs = 220;
 void ScheduleRestoreFocus() {
-    if (g.hwnd) SetTimer(g.hwnd, 3, 70, nullptr);
+    if (!g.hwnd) return;
+    g_restoreNotBefore = GetTickCount64() + kRestoreSettleMs;
+    SetTimer(g.hwnd, 3, 40, nullptr);
 }
 
 void RestorePreviousFocus() {
@@ -1544,8 +1545,9 @@ void RestorePreviousFocus() {
     }
     if (attachPrev) AttachThreadInput(curThread, prevThread, FALSE);
     if (attachFg) AttachThreadInput(curThread, fgThread, FALSE);
-    slim::diag::Log(L"UI", L"restore focus prev=%p fg=%p ok=%d", g.prevForeground,
-                    GetForegroundWindow(), GetForegroundWindow() == g.prevForeground ? 1 : 0);
+    slim::diag::Log(L"UI", L"restore focus prev=%p fg=%p ok=%d lbtn=%d", g.prevForeground,
+                    GetForegroundWindow(), GetForegroundWindow() == g.prevForeground ? 1 : 0,
+                    (GetAsyncKeyState(VK_LBUTTON) & 0x8000) ? 1 : 0);
 }
 
 // Hides the whole overlay while any in-game player menu (inventory, map, trade,
@@ -1564,7 +1566,6 @@ void SyncMenuVisibility() {
                     g.snap.slim.loadingScreen ? 1 : 0, g.snap.inWorld ? 1 : 0,
                     hide ? L"hidden" : L"shown");
     if (hide) {
-        g_hookLeftDown = false;
         g.dragging = false;
         g.mouseInside = false;
         g.cursorX = g.cursorY = -1;
@@ -1584,40 +1585,6 @@ void SyncMenuVisibility() {
         }
         InvalidateRect(g.hwnd, nullptr, FALSE);
     }
-}
-
-// Low-level mouse hook: while the cursor is over a clickable pixel of the
-// minimap overlay, physical left-button down/up are swallowed before they
-// reach other applications (the game reads mouse input at OS level and would
-// otherwise trigger an attack even though the overlay was clicked), then
-// re-posted to our own window. Mouse moves are never swallowed, so the cursor
-// moves and hover behave normally.
-LRESULT CALLBACK LowLevelMouseProc(int nCode, WPARAM wp, LPARAM lp) {
-    if (nCode == HC_ACTION && g.hwnd && (wp == WM_LBUTTONDOWN || wp == WM_LBUTTONUP)) {
-        const auto* ms = reinterpret_cast<const MSLLHOOKSTRUCT*>(lp);
-        bool intercept = false;
-        if (wp == WM_LBUTTONDOWN) {
-            if (!g.menuHidden && IsWindowVisible(g.hwnd)) {
-                intercept = WindowFromPoint(ms->pt) == g.hwnd;
-            }
-        } else if (g_hookLeftDown || g.dragging) {
-            intercept = true; // always deliver the matching release to us
-        }
-        if (intercept) {
-            POINT c = ms->pt;
-            ScreenToClient(g.hwnd, &c);
-            const LPARAM clp = MAKELPARAM(c.x, c.y);
-            if (wp == WM_LBUTTONDOWN) {
-                g_hookLeftDown = true;
-            } else {
-                g_hookLeftDown = false;
-            }
-            PostMessageW(g.hwnd, static_cast<UINT>(wp), wp == WM_LBUTTONDOWN ? MK_LBUTTON : 0, clp);
-            return 1; // swallow physical event so the game never sees it
-        }
-        if (wp == WM_LBUTTONUP) g_hookLeftDown = false;
-    }
-    return CallNextHookEx(g_mouseHook, nCode, wp, lp);
 }
 
 // ------------------------------------------------------------------ wndproc
@@ -1656,6 +1623,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         slim::AutoUpdateRequestCheck();
         TrackForegroundWindow();
         if (wp == 3) {
+            const bool physicallyDown = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+            if (physicallyDown || GetTickCount64() < g_restoreNotBefore) return 0; // keep polling
             KillTimer(hwnd, 3);
             RestorePreviousFocus();
             return 0;
@@ -1733,11 +1702,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_ERASEBKGND:
         return 1;
     case WM_MOUSEACTIVATE:
-        // Never activate: together with WS_EX_NOACTIVATE the game keeps
-        // foreground continuously (no focus bounce), while the low-level mouse
-        // hook prevents the physical click from reaching the game.
+        // Activate for the click duration so the game is inactive while the
+        // click is processed (matches the original no-attack behaviour).
         TrackForegroundWindow();
-        return MA_NOACTIVATE;
+        return MA_ACTIVATE;
     case WM_MOUSEMOVE: {
         if (g.dragging) {
             POINT pt{};
@@ -1788,9 +1756,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         const int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
         for (auto it = g.hits.rbegin(); it != g.hits.rend(); ++it) {
             if (x >= it->rc.left && x < it->rc.right && y >= it->rc.top && y < it->rc.bottom) {
-                if (!it->enabled) return 0; // focus returns after WM_LBUTTONUP
+                if (!it->enabled) return 0; // focus returns after release + settle delay
                 Activate(it->id, it->arg);
-                return 0; // focus returns after WM_LBUTTONUP + 70 ms
+                return 0; // focus returns after release + settle delay
             }
         }
         // Any non-interactive area drags the frameless window without ever
@@ -1839,10 +1807,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     case WM_DESTROY:
-        if (g_mouseHook) {
-            UnhookWindowsHookEx(g_mouseHook);
-            g_mouseHook = nullptr;
-        }
         KillTimer(hwnd, 1);
         KillTimer(hwnd, 3);
         if (g.engine) {
@@ -1938,16 +1902,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     const UINT sysDpi = GetDpiForSystem() ? GetDpiForSystem() : 96;
     const int initW = MulDiv(WIN_W, static_cast<int>(sysDpi), 96);
     const int initH = MulDiv(ComputeLayout().totalH, static_cast<int>(sysDpi), 96);
-    HWND hwnd = CreateWindowExW(WS_EX_APPWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE, wc.lpszClassName,
+    HWND hwnd = CreateWindowExW(WS_EX_APPWINDOW | WS_EX_LAYERED, wc.lpszClassName,
                                 L"恶意不息职业测试版小地图",
                                 WS_POPUP, CW_USEDEFAULT, CW_USEDEFAULT, initW, initH,
                                 nullptr, nullptr, hInst, nullptr);
     if (!hwnd) return 1;
     if (appIconBig) SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(appIconBig));
     if (appIconSmall) SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(appIconSmall));
-    g_mouseHook = SetWindowsHookExW(WH_MOUSE_LL, LowLevelMouseProc, hInst, 0);
-    slim::diag::Log(L"UI", L"mouse hook installed=%d err=%lu", g_mouseHook ? 1 : 0,
-                    g_mouseHook ? 0UL : GetLastError());
 
     g.assets.Initialize(hInst, nrfw::kAssetPakResourceId);
     g.engine = std::make_unique<TrainerEngine>();
