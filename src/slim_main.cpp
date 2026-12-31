@@ -72,7 +72,7 @@ constexpr int kWeatherChoiceCount = 5;
 
 // Fixed five-step time and weather choices.
 inline constexpr const wchar_t* kTimePresetZh[kTimePresetCount] = {L"系统", L"清晨", L"中午", L"黄昏", L"午夜"};
-inline constexpr float kTimePresetHours[kTimePresetCount] = {0.0f, 6.0f, 12.0f, 18.0f, 0.0f};
+inline constexpr float kTimePresetHours[kTimePresetCount] = {0.0f, 9.0f, 12.0f, 17.0f, 0.0f}; // 系统 / 清晨 09:00 / 中午 12:00 / 黄昏 17:00 / 午夜 00:00
 inline constexpr const wchar_t* kWeatherChoiceZh[kWeatherChoiceCount] = {L"系统", L"晴朗", L"小雨", L"雷暴", L"暴雨"};
 inline constexpr int kWeatherChoicePreset[kWeatherChoiceCount] = {0, 1, 2, 3, 7}; // index in kWeatherPresets
 
