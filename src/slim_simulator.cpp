@@ -10,8 +10,14 @@
 
 #include <windows.h>
 #include <objbase.h>
+#include <winhttp.h>
 
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <cwchar>
 #include <string>
+#include <vector>
 
 // The SDK header carries an MSVC-only #pragma warning; silence clang's
 // unknown-pragma warning here (stderr warnings make the PS build wrapper abort).
@@ -32,6 +38,17 @@ constexpr int kResWebView2Loader = 203;
 constexpr int kResSyncBridge = 204;
 constexpr wchar_t kSimVirtualHost[] = L"sim.local";
 constexpr wchar_t kSimStartUrl[] = L"https://sim.local/index.html";
+// Runtime simulator updates: checked in the background on startup, cached in
+// %LOCALAPPDATA%\NRFWOpenBetaTrainer\simulator\index.online.html and preferred
+// over the build-time embedded fallback on every later run.
+constexpr wchar_t kSimOnlineUrlPages[] = L"https://yeci-crypto.github.io/nrftw-simulator/index.html";
+constexpr wchar_t kSimOnlineUrlRaw[] = L"https://raw.githubusercontent.com/yeci-crypto/nrftw-simulator/main/index.html";
+constexpr const char kBridgeAnchor[] = "\n})();\n\n</script>";
+constexpr size_t kMinSimulatorHtmlBytes = 500u * 1024u;
+constexpr size_t kMaxSimulatorHtmlBytes = 24u * 1024u * 1024u;
+constexpr DWORD kSimHttpConnectTimeoutMs = 8000u;
+constexpr DWORD kSimHttpSendTimeoutMs = 10000u;
+constexpr DWORD kSimHttpReceiveTimeoutMs = 30000u;
 
 using CreateEnvFn = HRESULT(STDMETHODCALLTYPE*)(
     PCWSTR browserExecutableFolder, PCWSTR userDataFolder,
@@ -52,6 +69,7 @@ bool g_assetsReady = false;
 bool g_envCreating = false;
 bool g_comInitialized = false;
 std::function<std::string()> g_syncProvider;
+std::atomic<bool> g_onlineCheckStarted{false};
 
 void StartEnvironment();
 
@@ -106,6 +124,78 @@ bool ReadResourceBytes(HINSTANCE instance, int resId, std::string& out) {
     return true;
 }
 
+bool ReadWholeFile(const std::wstring& path, std::string& out) {
+    out.clear();
+    const HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER sz{};
+    if (!GetFileSizeEx(file, &sz) || sz.QuadPart < 0 || sz.QuadPart > static_cast<LONGLONG>(kMaxSimulatorHtmlBytes)) {
+        CloseHandle(file);
+        return false;
+    }
+    out.resize(static_cast<size_t>(sz.QuadPart));
+    DWORD got = 0;
+    const BOOL ok = out.empty() ||
+                    (ReadFile(file, out.data(), static_cast<DWORD>(out.size()), &got, nullptr) && got == out.size());
+    CloseHandle(file);
+    if (!ok) out.clear();
+    return ok;
+}
+
+// Write through a sibling temp file + atomic replace so a running WebView2 or a
+// crash can never observe a half-written page.
+bool WriteWholeFileAtomic(const std::wstring& path, const std::string& data) {
+    const std::wstring tmp = path + L".tmp";
+    const HANDLE file = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr,
+                                    CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    const BOOL ok = data.empty() ||
+                    (WriteFile(file, data.data(), static_cast<DWORD>(data.size()), &written, nullptr) &&
+                     written == data.size());
+    CloseHandle(file);
+    if (!ok) {
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
+    if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
+    return true;
+}
+
+bool ContainsNoCaseAscii(const std::string& haystack, size_t from, size_t count, const char* needle) {
+    std::string folded;
+    folded.reserve(std::min(count, haystack.size() - std::min(from, haystack.size())));
+    const size_t end = std::min(haystack.size(), from + count);
+    for (size_t i = from; i < end; ++i) {
+        folded.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(haystack[i]))));
+    }
+    return folded.find(needle) != std::string::npos;
+}
+
+// A downloaded/cached page must be a complete simulator HTML document with the
+// same main-IIFE closing anchor the sync bridge is injected into.
+bool ValidSimulatorHtml(const std::string& raw) {
+    if (raw.size() < kMinSimulatorHtmlBytes || raw.size() > kMaxSimulatorHtmlBytes) return false;
+    const bool headOk = ContainsNoCaseAscii(raw, 0, 4096, "<!doctype html") ||
+                        ContainsNoCaseAscii(raw, 0, 4096, "<html");
+    const size_t tailLen = std::min<size_t>(8192, raw.size());
+    const bool tailOk = ContainsNoCaseAscii(raw, raw.size() - tailLen, tailLen, "</html>");
+    if (!headOk || !tailOk) return false;
+    return raw.find(kBridgeAnchor) != std::string::npos;
+}
+
+std::wstring OnlineRawPath() {
+    return g_htmlDir + L"\\index.online.html";
+}
+
+std::wstring OnlineEtagPath() {
+    return g_htmlDir + L"\\index.online.etag";
+}
+
 std::string Base64Encode(const std::string& in) {
     static const char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     std::string out;
@@ -138,52 +228,219 @@ std::string Base64Encode(const std::string& in) {
     return out;
 }
 
-// Writes the embedded simulator HTML with the sync bridge injected inside the
-// page's main IIFE (so it can use the simulator's own state/functions). The
-// anchor is the IIFE close right before the final </script>.
-bool WriteSimulatorHtml(HINSTANCE instance, const std::wstring& dest) {
-    std::string raw;
-    if (!ReadResourceBytes(instance, kResSimulatorHtml, raw)) return false;
+// Prepares the served page from a raw simulator HTML: injects the sync bridge
+// inside the page's main IIFE (so it can use the simulator's own state and
+// functions). The anchor is the IIFE close right before the final </script>.
+std::string PrepareServedHtml(HINSTANCE instance, const std::string& raw) {
+    std::string page = raw;
     std::string bridge;
     if (!ReadResourceBytes(instance, kResSyncBridge, bridge)) {
         diag::Log(L"SIM", L"sync bridge resource missing; page loaded without sync button");
         bridge.clear();
     }
     if (!bridge.empty()) {
-        const std::string anchor = "\n})();\n\n</script>";
-        const size_t pos = raw.rfind(anchor);
+        const size_t pos = page.rfind(kBridgeAnchor);
         if (pos == std::string::npos) {
             diag::Log(L"SIM", L"sync bridge anchor not found; page loaded without sync button");
         } else {
-            raw.insert(pos, "\n" + bridge + "\n");
+            page.insert(pos, "\n" + bridge + "\n");
             diag::Log(L"SIM", L"sync bridge injected (%zu bytes)", bridge.size());
         }
     }
+    return page;
+}
+
+// Runtime-cached online page wins over the build-time embedded fallback; the
+// embedded copy is only used on first run or if the cache is missing/invalid.
+bool LoadSimulatorSource(HINSTANCE instance, std::string& raw) {
+    if (!g_htmlDir.empty() && ReadWholeFile(OnlineRawPath(), raw) && ValidSimulatorHtml(raw)) {
+        diag::Log(L"SIM", L"using cached online page (%zu bytes)", raw.size());
+        return true;
+    }
+    return ReadResourceBytes(instance, kResSimulatorHtml, raw);
+}
+
+bool WriteSimulatorHtml(HINSTANCE instance, const std::wstring& dest) {
+    std::string raw;
+    if (!LoadSimulatorSource(instance, raw)) return false;
+    const std::string page = PrepareServedHtml(instance, raw);
     // Skip rewriting when content is identical (avoids sharing races with a
     // page already loaded by WebView2 or another still-running instance).
     {
-        const HANDLE rf = CreateFileW(dest.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
-                                      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (rf != INVALID_HANDLE_VALUE) {
-            LARGE_INTEGER sz{};
-            bool same = false;
-            if (GetFileSizeEx(rf, &sz) && sz.QuadPart == static_cast<LONGLONG>(raw.size())) {
-                std::string existing(raw.size(), '\0');
-                DWORD got = 0;
-                same = ReadFile(rf, existing.data(), static_cast<DWORD>(existing.size()), &got, nullptr) &&
-                       got == existing.size() && existing == raw;
+        std::string existing;
+        if (ReadWholeFile(dest, existing) && existing == page) return true;
+    }
+    return WriteWholeFileAtomic(dest, page);
+}
+
+// --------------------------------------------------- runtime simulator update
+struct SimHttpGetResult {
+    DWORD status = 0;
+    std::string body;
+    std::string etag;
+};
+
+bool ParseHttpsUrl(const std::wstring& url, std::wstring& host, std::wstring& path) {
+    if (url.rfind(L"https://", 0) != 0) return false;
+    const size_t start = 8;
+    const size_t slash = url.find_first_of(L"/?", start);
+    host = slash == std::wstring::npos ? url.substr(start) : url.substr(start, slash - start);
+    if (host.empty() || host.find(L':') != std::wstring::npos) return false;
+    path = slash == std::wstring::npos ? L"/" : url.substr(slash);
+    if (path.empty() || path[0] != L'/') path = L"/" + path;
+    return true;
+}
+
+bool HttpGetSimulatorPage(const std::wstring& url, const std::string& etag, SimHttpGetResult& out) {
+    out = SimHttpGetResult{};
+    std::wstring host, path;
+    if (!ParseHttpsUrl(url, host, path)) return false;
+    HINTERNET session = WinHttpOpen(L"NRFW-Slim-Simulator/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                                    WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!session) return false;
+    DWORD connectTo = kSimHttpConnectTimeoutMs, sendTo = kSimHttpSendTimeoutMs, recvTo = kSimHttpReceiveTimeoutMs;
+    WinHttpSetOption(session, WINHTTP_OPTION_CONNECT_TIMEOUT, &connectTo, sizeof(connectTo));
+    WinHttpSetOption(session, WINHTTP_OPTION_SEND_TIMEOUT, &sendTo, sizeof(sendTo));
+    WinHttpSetOption(session, WINHTTP_OPTION_RECEIVE_TIMEOUT, &recvTo, sizeof(recvTo));
+    HINTERNET conn = WinHttpConnect(session, host.c_str(), INTERNET_DEFAULT_HTTPS_PORT, 0);
+    if (!conn) {
+        WinHttpCloseHandle(session);
+        return false;
+    }
+    HINTERNET req = WinHttpOpenRequest(conn, L"GET", path.c_str(), nullptr, WINHTTP_NO_REFERER,
+                                       WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+    if (!req) {
+        WinHttpCloseHandle(conn);
+        WinHttpCloseHandle(session);
+        return false;
+    }
+    DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
+    WinHttpSetOption(req, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
+
+    std::wstring headers = L"User-Agent: NRFW-Slim-Simulator/1.0\r\n"
+                           L"Accept: text/html,*/*\r\n"
+                           L"Cache-Control: no-cache\r\n";
+    if (!etag.empty()) {
+        headers += L"If-None-Match: ";
+        for (char c : etag) headers.push_back(static_cast<wchar_t>(static_cast<unsigned char>(c)));
+        headers += L"\r\n";
+    }
+    bool ok = false;
+    if (WinHttpSendRequest(req, headers.c_str(), static_cast<DWORD>(-1L), WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+        WinHttpReceiveResponse(req, nullptr)) {
+        DWORD status = 0, statusSize = sizeof(status);
+        if (WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSize, WINHTTP_NO_HEADER_INDEX)) {
+            out.status = status;
+            if (status == 304) {
+                ok = true;
+            } else if (status == 200) {
+                ok = true;
+                DWORD etagLen = 0;
+                WinHttpQueryHeaders(req, WINHTTP_QUERY_CUSTOM, L"ETag", WINHTTP_NO_OUTPUT_BUFFER,
+                                    &etagLen, WINHTTP_HEADER_NAME_BY_INDEX);
+                if (GetLastError() == ERROR_INSUFFICIENT_BUFFER && etagLen > 0) {
+                    std::wstring wide(etagLen / sizeof(wchar_t) + 1, L'\0');
+                    if (WinHttpQueryHeaders(req, WINHTTP_QUERY_CUSTOM, L"ETag", wide.data(),
+                                            &etagLen, WINHTTP_HEADER_NAME_BY_INDEX)) {
+                        wide.resize(wcslen(wide.c_str()));
+                        for (wchar_t ch : wide) {
+                            if (ch >= 32 && ch < 127) out.etag.push_back(static_cast<char>(ch));
+                        }
+                    }
+                }
+                size_t total = 0;
+                std::vector<char> buf(32768);
+                for (;;) {
+                    DWORD avail = 0;
+                    if (!WinHttpQueryDataAvailable(req, &avail)) { ok = false; break; }
+                    if (avail == 0) break;
+                    const DWORD chunk = std::min<DWORD>(avail, static_cast<DWORD>(buf.size()));
+                    DWORD readNow = 0;
+                    if (!WinHttpReadData(req, buf.data(), chunk, &readNow) || readNow == 0) {
+                        ok = false;
+                        break;
+                    }
+                    if (total + readNow > kMaxSimulatorHtmlBytes) { ok = false; break; }
+                    total += readNow;
+                    out.body.append(buf.data(), readNow);
+                }
             }
-            CloseHandle(rf);
-            if (same) return true;
         }
     }
-    const HANDLE file = CreateFileW(dest.c_str(), GENERIC_WRITE, 0, nullptr,
-                                    CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return false;
-    DWORD written = 0;
-    const BOOL ok = WriteFile(file, raw.data(), static_cast<DWORD>(raw.size()), &written, nullptr);
-    CloseHandle(file);
-    return ok && written == raw.size();
+    WinHttpCloseHandle(req);
+    WinHttpCloseHandle(conn);
+    WinHttpCloseHandle(session);
+    return ok;
+}
+
+void StartOnlineRefresh(HINSTANCE instance);
+
+DWORD WINAPI OnlineRefreshThreadProc(LPVOID param) {
+    HINSTANCE instance = static_cast<HINSTANCE>(param);
+    std::string cachedRaw;
+    const bool hasCached = ReadWholeFile(OnlineRawPath(), cachedRaw) && ValidSimulatorHtml(cachedRaw);
+    std::string etag;
+    {
+        std::string text;
+        if (ReadWholeFile(OnlineEtagPath(), text)) {
+            for (char c : text) {
+                if (c == '\r' || c == '\n' || c == ' ') break;
+                etag.push_back(c);
+            }
+        }
+    }
+    const wchar_t* urls[] = { kSimOnlineUrlPages, kSimOnlineUrlRaw };
+    for (const wchar_t* url : urls) {
+        SimHttpGetResult res;
+        if (!HttpGetSimulatorPage(url, etag, res)) {
+            diag::Log(L"SIM", L"online check failed (network): %ls", url);
+            continue;
+        }
+        if (res.status == 304) {
+            diag::Log(L"SIM", L"online page up to date (304)");
+            return 0;
+        }
+        if (res.status != 200) {
+            diag::Log(L"SIM", L"online check HTTP %lu: %ls", static_cast<unsigned long>(res.status), url);
+            continue;
+        }
+        if (!ValidSimulatorHtml(res.body)) {
+            diag::Log(L"SIM", L"online page rejected (invalid HTML %zu bytes)", res.body.size());
+            continue;
+        }
+        const bool same = hasCached && res.body == cachedRaw;
+        if (!same) {
+            if (!WriteWholeFileAtomic(OnlineRawPath(), res.body)) {
+                diag::Log(L"SIM", L"online page save failed (%zu bytes)", res.body.size());
+                continue;
+            }
+            const std::string page = PrepareServedHtml(instance, res.body);
+            if (!WriteWholeFileAtomic(g_htmlPath, page)) {
+                diag::Log(L"SIM", L"online page activation failed (%zu bytes)", page.size());
+                continue;
+            }
+            diag::Log(L"SIM", L"online page updated (%zu bytes) -> %ls; applies on next open",
+                      res.body.size(), url);
+        } else {
+            diag::Log(L"SIM", L"online page unchanged (%zu bytes)", res.body.size());
+        }
+        if (!res.etag.empty()) WriteWholeFileAtomic(OnlineEtagPath(), res.etag);
+        return 0;
+    }
+    return 0;
+}
+
+void StartOnlineRefresh(HINSTANCE instance) {
+    bool expected = false;
+    if (!g_onlineCheckStarted.compare_exchange_strong(expected, true)) return;
+    if (g_htmlDir.empty() || g_htmlPath.empty()) return;
+    HANDLE thread = CreateThread(nullptr, 0, OnlineRefreshThreadProc, instance, 0, nullptr);
+    if (thread) {
+        CloseHandle(thread);
+    } else {
+        diag::Log(L"SIM", L"online check thread failed err=%lu", GetLastError());
+    }
 }
 
 void ApplyBounds() {
@@ -545,6 +802,7 @@ void PrewarmSimulator(HINSTANCE instance) {
         diag::Log(L"SIM", L"prewarm assets ready in %llu ms", (unsigned long long)(GetTickCount64() - t0));
     }
     StartEnvironment();
+    StartOnlineRefresh(instance);
 }
 
 bool OpenSimulatorWindow(HINSTANCE instance, HWND owner) {
@@ -575,6 +833,7 @@ bool OpenSimulatorWindow(HINSTANCE instance, HWND owner) {
         }
         g_assetsReady = true;
     }
+    StartOnlineRefresh(instance);
     if (!EnsureWindowClass(instance)) {
         MessageBoxW(owner, L"无法注册配装模拟器窗口。", kSimWindowTitle, MB_ICONERROR | MB_OK);
         return false;
