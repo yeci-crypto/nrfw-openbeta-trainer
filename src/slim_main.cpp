@@ -63,7 +63,9 @@ constexpr int COMBAT_H = 120;
 constexpr int WORLD_H = 134;        // no radar toggle row (minimap is always visual)
 constexpr int CONTENT_H = COMBAT_H + WORLD_H;
 constexpr int MAPCFG_ROW_H = 30;
-constexpr int MAPCFG_H = 8 + 8 * MAPCFG_ROW_H + 4; // minimap marker legend / config panel
+constexpr int PANEL_PAD = 12;       // inner padding between panel border and controls
+constexpr int PANEL_RADIUS = 18;    // large corner radius of framed panels
+constexpr int MAPCFG_H = PANEL_PAD * 2 + 8 * MAPCFG_ROW_H; // minimap marker legend / config panel
 constexpr int kNoPos = -100000;
 constexpr int kTimePresetCount = 5;
 constexpr int kWeatherChoiceCount = 5;
@@ -91,14 +93,15 @@ bool IsWeatherChoicePreset(int preset) noexcept {
 constexpr COLORREF kAccent     = RGB(0xFF, 0x5A, 0x1F); // bright orange-red highlight
 constexpr COLORREF kAccentDim  = RGB(0x4A, 0x22, 0x14); // disabled accent fill
 constexpr COLORREF kCtlWell    = RGB(0x24, 0x22, 0x24); // segmented container
-constexpr COLORREF kCtlHover   = RGB(0x2E, 0x2D, 0x30); // hover wash
+constexpr COLORREF kCtlHover   = RGB(0x3C, 0x3A, 0x3E); // hover wash
 constexpr COLORREF kCtlLabel   = RGB(0xBC, 0xB9, 0xBA); // idle option label
 constexpr COLORREF kCtlTextOn  = RGB(0xFF, 0xFF, 0xFF); // active label
 constexpr COLORREF kCtlTextOff = RGB(0x8A, 0x87, 0x88); // disabled label
 constexpr COLORREF kCtlTextDim = RGB(0xB8, 0x96, 0x84); // disabled selected label
 constexpr COLORREF kSwitchOff  = RGB(0x3A, 0x39, 0x3B); // switch track (off)
 constexpr COLORREF kSwitchKnob = RGB(0xFF, 0xFF, 0xFF); // square switch knob
-constexpr COLORREF kRadarWell  = RGB(0x20, 0x1E, 0x20); // translucent settings plate
+constexpr COLORREF kPanelBg    = RGB(0x17, 0x16, 0x18); // opaque framed panel fill
+constexpr COLORREF kPanelRim   = RGB(0xC8, 0xC4, 0xC4); // panel border (matches rim button rim)
 constexpr COLORREF kFinleyGold = RGB(0xFF, 0xE2, 0x3D); // Finley message / minimap star
 constexpr COLORREF kSimLinkCol = RGB(0x76, 0xE7, 0xCE); // clickable simulator link message
 constexpr COLORREF kPendingCol = RGB(0xFF, 0x8C, 0x42); // clickable abnormal-log reminder
@@ -211,6 +214,11 @@ struct App {
     uint64_t timeAppliedRev = 0;
     ULONGLONG startTickMs = 0; // reference tick for the 30 s message-strip rotation
     bool launchHadPending = false; // schedule includes 3 abnormal-log slots this launch
+
+    struct OpaquePanel { RECT rc; int radius; };
+    std::vector<OpaquePanel> opaquePanels; // panels forced fully opaque in Present()
+    std::wstring feedbackText;       // one-shot action feedback shown in the message strip
+    ULONGLONG feedbackUntilMs = 0;
 };
 
 App g;
@@ -525,7 +533,7 @@ struct Layout {
 
 int ListPanelHeight() {
     const int n = static_cast<int>(g.rows.size());
-    return n > 0 ? (12 + n * RADAR_ROW_H + 8) : 44;
+    return n > 0 ? (PANEL_PAD * 2 + n * RADAR_ROW_H + 4) : (44 + PANEL_PAD * 2);
 }
 
 // Circular rim button anchored on the minimap circumference (clockwise from 12 o'clock).
@@ -563,7 +571,7 @@ Layout ComputeLayout() {
         y += L.listH;
     }
     if (g.showSettings) {
-        const int settingsH = (g.snap.connected && g.snap.inWorld) ? CONTENT_H : 44;
+        const int settingsH = ((g.snap.connected && g.snap.inWorld) ? CONTENT_H : 44) + PANEL_PAD * 2;
         L.settings = Sc(0, y, WIN_W, y + settingsH);
         y += settingsH;
     }
@@ -828,11 +836,6 @@ void DrawWorldBlock(HDC dc, const RECT& c) {
 
 }
 
-bool CursorInRect(const RECT& r) {
-    return g.cursorX >= 0 && g.cursorY >= 0 &&
-           g.cursorX >= r.left && g.cursorX < r.right && g.cursorY >= r.top && g.cursorY < r.bottom;
-}
-
 void DrawGearIcon(HDC dc, int cx, int cy, COLORREF col) {
     constexpr double kPi = 3.14159265358979323846;
     const int r = S(4);
@@ -868,14 +871,48 @@ RadarMarkerStyle CurrentMarkerStyle() {
     return st;
 }
 
+// Opaque framed panel: dark fill + light 2 px rim with large rounded corners,
+// matching the circular rim buttons. Registered so Present() keeps every pixel
+// inside the rounded rect fully opaque (alpha 255) instead of deriving alpha
+// from brightness.
+void DrawPanelFrame(HDC dc, const RECT& rc) {
+    const int d = S(PANEL_RADIUS) * 2;
+    HBRUSH br = CreateSolidBrush(kPanelBg);
+    HPEN pen = CreatePen(PS_SOLID, std::max(1, S(2)), kPanelRim);
+    HGDIOBJ ob = SelectObject(dc, br);
+    HGDIOBJ op = SelectObject(dc, pen);
+    RoundRect(dc, rc.left, rc.top, rc.right, rc.bottom, d, d);
+    SelectObject(dc, op);
+    SelectObject(dc, ob);
+    DeleteObject(pen);
+    DeleteObject(br);
+    g.opaquePanels.push_back({rc, S(PANEL_RADIUS)});
+}
+
+RECT PanelContent(const RECT& rc) {
+    const int p = S(PANEL_PAD);
+    return RECT{rc.left + p, rc.top + p, rc.right - p, rc.bottom - p};
+}
+
+void FillRoundedRect(HDC dc, const RECT& rc, int radius, COLORREF col) {
+    HBRUSH br = CreateSolidBrush(col);
+    HGDIOBJ ob = SelectObject(dc, br);
+    HGDIOBJ op = SelectObject(dc, GetStockObject(NULL_PEN));
+    RoundRect(dc, rc.left, rc.top, rc.right, rc.bottom, radius * 2, radius * 2);
+    SelectObject(dc, op);
+    SelectObject(dc, ob);
+    DeleteObject(br);
+}
+
 // Minimap marker legend and visibility config. All eight marker classes are listed
 // with the exact glyphs drawn by SlimRadar::PaintGlyph; shapes and colors are fixed.
-void DrawMapCfgPanel(HDC dc, const RECT& c) {
-    if (CursorInRect(c)) FillSolidRect(dc, c, kRadarWell);
+void DrawMapCfgPanel(HDC dc, const RECT& outer) {
+    DrawPanelFrame(dc, outer);
+    const RECT c = PanelContent(outer);
     const int left = c.left, right = c.right;
-    int y = c.top + S(6);
-    const int labelRight = left + S(76);
-    const int glyphStart = left + S(82);
+    int y = c.top;
+    const int labelRight = left + S(64);
+    const int glyphStart = left + S(72);
     const int glyphStep = S(18);
     const int glyphR = S(5);
     const int switchLeft = right - S(36);
@@ -884,6 +921,9 @@ void DrawMapCfgPanel(HDC dc, const RECT& c) {
     auto row = [&](const wchar_t* label, bool on, int hitId,
                    std::initializer_list<G> glyphs) {
         const RECT rc{left, y, right, y + S(MAPCFG_ROW_H)};
+        if (hitId >= 0 && IsHover(hitId, 0)) {
+            FillRoundedRect(dc, RECT{rc.left, rc.top + S(2), rc.right, rc.bottom - S(2)}, S(10), kCtlHover);
+        }
         const int cy = (rc.top + rc.bottom) / 2;
         DrawText1(dc, label, RECT{left + S(4), rc.top, labelRight, rc.bottom},
                   g.fBody, on ? kCtlLabel : kCtlTextOff, DT_LEFT);
@@ -927,10 +967,10 @@ bool DrawWaitingNotice(HDC dc, const RECT& panel) {
     return true;
 }
 
-void DrawSettings(HDC dc, const RECT& c) {
+void DrawSettings(HDC dc, const RECT& outer) {
+    DrawPanelFrame(dc, outer);
+    const RECT c = PanelContent(outer);
     if (DrawWaitingNotice(dc, c)) return;
-    // Plate appears only while the pointer is over this panel.
-    if (CursorInRect(c)) FillSolidRect(dc, c, kRadarWell);
     const RECT combat{c.left, c.top, c.right, c.top + S(COMBAT_H)};
     const RECT world{c.left, c.top + S(COMBAT_H), c.right, c.bottom};
     DrawCombatBlock(dc, combat);
@@ -1121,6 +1161,15 @@ void DrawMinimapUi(HDC dc, const Layout& L) {
     // clickable abnormal-log reminder; afterwards the strip cycles through the
     // latest message, Finley's location and the version/auto-update status, with
     // each special announcement still having a 10% chance per slot.
+    if (!g.feedbackText.empty()) {
+        if (GetTickCount64() < g.feedbackUntilMs) {
+            RECT trc{L.msg.left + S(10), L.msg.top + S(2), L.msg.right - S(10), L.msg.bottom + S(2)};
+            DrawTextShadowed(dc, g.feedbackText, trc, g.fSmall, kAccentSage,
+                             DT_CENTER | DT_END_ELLIPSIS);
+            return;
+        }
+        g.feedbackText.clear();
+    }
     const auto upd = slim::AutoUpdateGetStatus();
     const bool hasAction = !g.snap.lastActionMessage.empty();
     const std::wstring msgText = hasAction ? g.snap.lastActionMessage : upd.message;
@@ -1215,13 +1264,14 @@ void DrawMinimapUi(HDC dc, const Layout& L) {
     }
 }
 
-void DrawListPanel(HDC dc, const RECT& panel) {
-    if (CursorInRect(panel)) FillSolidRect(dc, panel, kRadarWell);
+void DrawListPanel(HDC dc, const RECT& outer) {
+    DrawPanelFrame(dc, outer);
+    const RECT content = PanelContent(outer);
     const int rowH = S(RADAR_ROW_H);
     const int total = static_cast<int>(g.rows.size());
 
     if (total == 0) {
-        if (DrawWaitingNotice(dc, panel)) return;
+        if (DrawWaitingNotice(dc, content)) return;
         std::wstring msg;
         if (!g.snap.realmWriteAllowed) msg = L"共享 / 联机模式 · 雷达不可用";
         else if (!g.snap.shortcuts) msg = L"雷达初始化中…";
@@ -1230,11 +1280,11 @@ void DrawListPanel(HDC dc, const RECT& panel) {
             swprintf(buf, 48, L"%.0f 米内没有捷径", static_cast<double>(CurrentRangeMeters()));
             msg = buf;
         }
-        DrawTextShadowed(dc, msg, panel, g.fSmall, kCtlLabel, DT_CENTER);
+        DrawTextShadowed(dc, msg, content, g.fSmall, kCtlLabel, DT_CENTER);
         return;
     }
 
-    const RECT inner{panel.left + S(8), panel.top + S(12), panel.right - S(10), panel.bottom - S(4)};
+    const RECT inner{content.left + S(2), content.top, content.right - S(2), content.bottom};
     const int saved = SaveDC(dc);
     IntersectClipRect(dc, inner.left, inner.top, inner.right, inner.bottom);
     const int rowW = inner.right - inner.left;
@@ -1260,6 +1310,7 @@ void DrawListPanel(HDC dc, const RECT& panel) {
 // ------------------------------------------------------------------ paint
 void PaintAll(HDC dc, const RECT& cr) {
     g.hits.clear();
+    g.opaquePanels.clear();
 
     // Fully transparent base (alpha 0): no rectangular tint or plate outside
     // the circular minimap, buttons, text and hovered panel plates.
@@ -1324,10 +1375,23 @@ void Present() {
         if (p[2] > m) m = p[2];
         int a = m * 4; // empty pixels fully transparent, plates ~30-56%, any text/mark opaque
         if (a > 255) a = 255;
+        const int x = i % w, y = i / w;
         if (disc.valid) {
-            const int x = i % w, y = i / w;
             const int dx = x - disc.cx, dy = y - disc.cy;
             if (dx * dx + dy * dy <= r2) a = 255; // minimap disc stays opaque
+        }
+        for (const auto& op : g.opaquePanels) {
+            if (x < op.rc.left || x >= op.rc.right || y < op.rc.top || y >= op.rc.bottom) continue;
+            // Rounded-rect membership: inside the corner circles keeps alpha 255,
+            // pixels in the corner cut-outs stay transparent.
+            const int cxL = op.rc.left + op.radius, cxR = op.rc.right - 1 - op.radius;
+            const int cyT = op.rc.top + op.radius, cyB = op.rc.bottom - 1 - op.radius;
+            int ox = 0, oy = 0;
+            if (x < cxL) ox = cxL - x; else if (x > cxR) ox = x - cxR;
+            if (y < cyT) oy = cyT - y; else if (y > cyB) oy = y - cyB;
+            const bool inside = !(ox > 0 && oy > 0 && ox * ox + oy * oy > op.radius * op.radius);
+            a = inside ? 255 : 0;
+            break;
         }
         p[3] = static_cast<unsigned char>(a);
     }
@@ -1349,6 +1413,14 @@ void Present() {
 }
 
 // ------------------------------------------------------------------ actions
+// One-shot feedback: shown in the message strip immediately, then normal
+// rotation resumes (appears once per click).
+void SetFeedback(const std::wstring& text) {
+    g.feedbackText = text;
+    g.feedbackUntilMs = GetTickCount64() + 3500;
+    if (g.hwnd) InvalidateRect(g.hwnd, nullptr, FALSE);
+}
+
 void Activate(int id, int arg) {
     if (!g.engine) return;
     slim::diag::Log(L"UI", L"activate id=%d arg=%d", id, arg);
@@ -1375,6 +1447,7 @@ void Activate(int id, int arg) {
         g.hoverId = H_NONE;
         g.hoverArg = 0;
         g.hits.clear();
+        SetFeedback(open ? L"已打开捷径列表" : L"已关闭捷径列表");
         ResizeToContent();
         InvalidateRect(g.hwnd, nullptr, FALSE);
         return;
@@ -1385,6 +1458,7 @@ void Activate(int id, int arg) {
         g.hoverId = H_NONE;
         g.hoverArg = 0;
         g.hits.clear();
+        SetFeedback(open ? L"已打开设定" : L"已关闭设定");
         ResizeToContent();
         InvalidateRect(g.hwnd, nullptr, FALSE);
         return;
@@ -1395,27 +1469,34 @@ void Activate(int id, int arg) {
         g.hoverId = H_NONE;
         g.hoverArg = 0;
         g.hits.clear();
+        SetFeedback(open ? L"已打开小地图标记" : L"已关闭小地图标记");
         ResizeToContent();
         InvalidateRect(g.hwnd, nullptr, FALSE);
         return;
     } else if (id == H_MM_SHORTCUTS) {
         g.cfg.mmShortcuts = !g.cfg.mmShortcuts;
         SaveConfig();
+        SetFeedback(g.cfg.mmShortcuts ? L"捷径标记：已开启" : L"捷径标记：已关闭");
     } else if (id == H_MM_VENDOR) {
         g.cfg.mmVendor = !g.cfg.mmVendor;
         SaveConfig();
+        SetFeedback(g.cfg.mmVendor ? L"商人标记：已开启" : L"商人标记：已关闭");
     } else if (id == H_MM_NPC) {
         g.cfg.mmNpc = !g.cfg.mmNpc;
         SaveConfig();
+        SetFeedback(g.cfg.mmNpc ? L"任务给予者标记：已开启" : L"任务给予者标记：已关闭");
     } else if (id == H_MM_QUEST) {
         g.cfg.mmQuest = !g.cfg.mmQuest;
         SaveConfig();
+        SetFeedback(g.cfg.mmQuest ? L"任务目标标记：已开启" : L"任务目标标记：已关闭");
     } else if (id == H_MM_AREA) {
         g.cfg.mmArea = !g.cfg.mmArea;
         SaveConfig();
+        SetFeedback(g.cfg.mmArea ? L"任务区域标记：已开启" : L"任务区域标记：已关闭");
     } else if (id == H_MM_CHEST) {
         g.cfg.mmChest = !g.cfg.mmChest;
         SaveConfig();
+        SetFeedback(g.cfg.mmChest ? L"传送门宝箱标记：已开启" : L"传送门宝箱标记：已关闭");
     } else if (id == H_CLOSE) {
         PostMessageW(g.hwnd, WM_CLOSE, 0, 0);
         return;
@@ -1424,7 +1505,10 @@ void Activate(int id, int arg) {
             ++g.cfg.zoom;
             RebuildRadarRows();
             if (g.showList) ResizeToContent();
+            SetFeedback(L"小地图已放大 · 第 " + std::to_wstring(g.cfg.zoom + 1) + L" 档");
             InvalidateRect(g.hwnd, nullptr, FALSE);
+        } else {
+            SetFeedback(L"已是最大放大档");
         }
         return;
     } else if (id == H_ZOOM_OUT) {
@@ -1432,28 +1516,37 @@ void Activate(int id, int arg) {
             --g.cfg.zoom;
             RebuildRadarRows();
             if (g.showList) ResizeToContent();
+            SetFeedback(L"小地图已缩小 · 第 " + std::to_wstring(g.cfg.zoom + 1) + L" 档");
             InvalidateRect(g.hwnd, nullptr, FALSE);
+        } else {
+            SetFeedback(L"已是最小放大档");
         }
         return;
     } else if (id == H_SIMULATOR) {
         slim::diag::Log(L"UI", L"open built-in simulator (8 o'clock)");
+        SetFeedback(L"正在打开恶意不息配装模拟器");
         slim::OpenSimulatorWindow(g.inst, g.hwnd, g.prevForeground);
     } else if (id == H_PARRY) {
         g.cfg.parry = std::clamp(arg, 0, static_cast<int>(slim::kLevelCount) - 1);
         SaveConfig();
         SendSlimMerits(snap);
+        SetFeedback(L"弹反窗口：已设为 " + FormatLevel(slim::kParryLevels[g.cfg.parry], true));
     } else if (id == H_EXP) {
         g.cfg.exp = std::clamp(arg, 0, static_cast<int>(slim::kLevelCount) - 1);
         SaveConfig();
         SendSlimMerits(snap);
+        SetFeedback(L"经验倍率：已设为 " + FormatLevel(slim::kProgressionLevels[g.cfg.exp], false));
     } else if (id == H_INSIGHT) {
         g.cfg.insight = std::clamp(arg, 0, static_cast<int>(slim::kLevelCount) - 1);
         SaveConfig();
         SendSlimMerits(snap);
+        SetFeedback(L"洞察倍率：已设为 " + FormatLevel(slim::kProgressionLevels[g.cfg.insight], false));
     } else if (id == H_GATHER) {
         g.cfg.gather = std::clamp(arg, 0, static_cast<int>(slim::kLevelCount) - 1);
         SaveConfig();
         SendSlimMerits(snap);
+        SetFeedback(L"采集倍率：已设为 " +
+                    FormatLevel(static_cast<float>(slim::kGatherLevels[g.cfg.gather]), true));
     } else if (id == H_WEATHER) {
         const int choice = std::clamp(arg, 0, kWeatherChoiceCount - 1);
         g.cfg.weatherPreset = kWeatherChoicePreset[choice];
@@ -1462,14 +1555,20 @@ void Activate(int id, int arg) {
             if (g.engine->RequestSetWeatherPreset(snap.worldRevision, g.cfg.weatherPreset))
                 g.weatherAppliedRev = snap.worldRevision;
         }
+        SetFeedback(std::wstring(L"天气：") + kWeatherChoiceZh[choice]);
     } else if (id == H_TIME) {
         g.cfg.timePreset = std::clamp(arg, 0, kTimePresetCount - 1);
         g.timeAppliedRev = 0;
         SaveConfig();
         SendSlimMerits(snap);
+        SetFeedback(std::wstring(L"时间：") + kTimePresetZh[g.cfg.timePreset]);
     } else if (id == H_RESTOCK) {
-        if (snap.inWorld && snap.realmWriteAllowed)
+        if (snap.inWorld && snap.realmWriteAllowed) {
             g.engine->RequestRestockAllVendors(snap.worldRevision);
+            SetFeedback(L"已请求立即补货");
+        } else {
+            SetFeedback(L"当前无法补货");
+        }
     }
     InvalidateRect(g.hwnd, nullptr, FALSE);
 }

@@ -36,7 +36,7 @@ function Invoke-Tool {
     $prev = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
-        & $Exe @Arguments
+        & $Exe @Arguments 2>&1 | Out-Host
         $code = $LASTEXITCODE
     } finally {
         $ErrorActionPreference = $prev
@@ -283,9 +283,9 @@ if ($Slim) {
             throw "Node.js not found to run $FetchSimScript"
         }
         Write-Host "[0c/3] Updating embedded loadout simulator (scripts/fetch_simulator.mjs)..."
-        & $NodeExe $FetchSimScript
-        if ($LASTEXITCODE -ne 0) {
-            throw "Simulator HTML fetch failed with exit code $LASTEXITCODE"
+        $fetchExit = Invoke-Tool -Exe $NodeExe -Arguments @($FetchSimScript)
+        if ($fetchExit -ne 0) {
+            throw "Simulator HTML fetch failed with exit code $fetchExit"
         }
     }
 }
