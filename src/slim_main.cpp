@@ -1609,16 +1609,6 @@ LRESULT CALLBACK LowLevelMouseProc(int nCode, WPARAM wp, LPARAM lp) {
             const LPARAM clp = MAKELPARAM(c.x, c.y);
             if (wp == WM_LBUTTONDOWN) {
                 g_hookLeftDown = true;
-                // Also take foreground for the click duration (AttachThreadInput
-                // unlocks SetForegroundWindow from the hook thread).
-                const HWND fg = GetForegroundWindow();
-                const DWORD fgThread = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
-                const DWORD curThread = GetCurrentThreadId();
-                const bool attached = fgThread != 0 && fgThread != curThread &&
-                                      AttachThreadInput(curThread, fgThread, TRUE) != FALSE;
-                BringWindowToTop(g.hwnd);
-                SetForegroundWindow(g.hwnd);
-                if (attached) AttachThreadInput(curThread, fgThread, FALSE);
             } else {
                 g_hookLeftDown = false;
             }
@@ -1743,11 +1733,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_ERASEBKGND:
         return 1;
     case WM_MOUSEACTIVATE:
-        // Take foreground for the duration of the click so the game (now
-        // inactive) does not receive the click via raw input / polling; focus
-        // is returned after WM_LBUTTONUP + 70 ms (see ScheduleRestoreFocus).
+        // Never activate: together with WS_EX_NOACTIVATE the game keeps
+        // foreground continuously (no focus bounce), while the low-level mouse
+        // hook prevents the physical click from reaching the game.
         TrackForegroundWindow();
-        return MA_ACTIVATE;
+        return MA_NOACTIVATE;
     case WM_MOUSEMOVE: {
         if (g.dragging) {
             POINT pt{};
@@ -1948,7 +1938,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     const UINT sysDpi = GetDpiForSystem() ? GetDpiForSystem() : 96;
     const int initW = MulDiv(WIN_W, static_cast<int>(sysDpi), 96);
     const int initH = MulDiv(ComputeLayout().totalH, static_cast<int>(sysDpi), 96);
-    HWND hwnd = CreateWindowExW(WS_EX_APPWINDOW | WS_EX_LAYERED, wc.lpszClassName,
+    HWND hwnd = CreateWindowExW(WS_EX_APPWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE, wc.lpszClassName,
                                 L"恶意不息职业测试版小地图",
                                 WS_POPUP, CW_USEDEFAULT, CW_USEDEFAULT, initW, initH,
                                 nullptr, nullptr, hInst, nullptr);
