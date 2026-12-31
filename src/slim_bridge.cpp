@@ -12,6 +12,7 @@
 #include "slim_npc_catalog.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <functional>
@@ -21,6 +22,10 @@
 
 namespace nrfw::slim {
 namespace {
+
+std::atomic<bool> g_loadingActive{false};
+std::atomic<uint64_t> g_loadingEndTick{0};
+constexpr uint64_t kSlimWriteGraceMs = 2000;
 
 // Current-build fallbacks, only used when field-name resolution fails.
 // Review this table first after a game or upstream update.
@@ -826,6 +831,11 @@ void ReadOverlayState(const ProcessMemory& proc, const Il2CppResolver& il2cpp,
     out.playerMenuOpen = r.ReadPlayerMenuOpen(proc, il2cpp, world);
     out.cinematicPlaying = r.ReadCinematicPlaying(proc, il2cpp, world);
     out.loadingScreen = r.ReadLoadingScreenActive(proc, il2cpp, world);
+    if (out.loadingScreen) {
+        g_loadingActive.store(true, std::memory_order_relaxed);
+    } else if (g_loadingActive.exchange(false, std::memory_order_relaxed)) {
+        g_loadingEndTick.store(GetTickCount64(), std::memory_order_relaxed);
+    }
     const ULONGLONG nowMs = GetTickCount64();
     // Skip the heavy ECS scans while the game is loading a new area: the
     // overlay is hidden then, and avoiding thousands of cross-process reads
@@ -850,6 +860,16 @@ void ReadOverlayState(const ProcessMemory& proc, const Il2CppResolver& il2cpp,
     }
     out.mapMarkers = r.cachedMapMarkers;
     out.mapMarkersRevision = r.mapMarkersRevision;
+}
+
+bool IsLoadingScreenActive() {
+    return g_loadingActive.load(std::memory_order_relaxed);
+}
+
+bool IsSlimWriteDeferred() {
+    if (g_loadingActive.load(std::memory_order_relaxed)) return true;
+    const uint64_t ended = g_loadingEndTick.load(std::memory_order_relaxed);
+    return ended != 0 && GetTickCount64() - ended < kSlimWriteGraceMs;
 }
 
 } // namespace nrfw::slim

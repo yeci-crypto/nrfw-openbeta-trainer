@@ -31,4 +31,12 @@ void ResetOverlayReader();
 void ReadOverlayState(const ProcessMemory& proc, const Il2CppResolver& il2cpp,
                       const OverlayWorldView& world, SlimOverlayState& out);
 
+// True while the game is showing a loading screen for a new area/scene.
+bool IsLoadingScreenActive();
+
+// True while slim memory writes should be deferred: during a loading screen and
+// for a short grace period after it ends, so the game can finish streaming the
+// new scene without competing writes (restores/multiplier applies/weather/time).
+bool IsSlimWriteDeferred();
+
 } // namespace nrfw::slim

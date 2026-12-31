@@ -4811,6 +4811,10 @@ struct TrainerEngine::Impl {
     std::vector<GatherLootTarget> gatherLootTargets;
     bool gatherLootTargetsResolved = false;
     int32_t gatherLootAppliedMult = 1;
+#ifdef NRFW_SLIM_BUILD
+    uint64_t slimLastToggleRev = 0;
+    ULONGLONG slimPostTransitionUntil = 0;
+#endif
     ULONGLONG lastGatherLootResolveAttemptMs = 0;
     bool gatherLootOffsetsResolved = false;
     uintptr_t clsSpecificItemLoot = 0;
@@ -9216,6 +9220,17 @@ struct TrainerEngine::Impl {
             ReleaseToggleRequest();
             return;
         }
+#ifdef NRFW_SLIM_BUILD
+        // Defer every game-memory write while a new area is loading and for a
+        // grace period afterwards (plus after each world/scene revision change).
+        // The game does not need combat/gather multipliers during that window,
+        // so there is no reason to compete with scene streaming.
+        if (worldRevision != slimLastToggleRev) {
+            slimLastToggleRev = worldRevision;
+            slimPostTransitionUntil = GetTickCount64() + 2500;
+        }
+        if (slim::IsSlimWriteDeferred() || GetTickCount64() < slimPostTransitionUntil) return;
+#endif
         const uint32_t controls = SampleControls(0x3fu);
 #ifdef NRFW_COOP_SYNC_PROTO
         if (world.access == WorldAccess::Coop && simTargets.coopSyncReady) {

@@ -20,6 +20,7 @@
 
 #include "asset_manifest.hpp"
 #include "slim_autoupdate.hpp"
+#include "slim_bridge.hpp"
 #include "slim_config.hpp"
 #include "moonknight_venompool_provenance.hpp"
 #include "slim_diag.hpp"
@@ -458,6 +459,14 @@ bool RebuildRadarRows() {
 void SendSlimMerits(const LiveSnapshot& s) {
     if (!s.inWorld || !s.writeAllowed || s.worldRevision == 0) return;
     const uint64_t rev = s.worldRevision;
+    // Defer all desired-state writes until the scene has loaded and settled.
+    static uint64_t lastQueuedRev = 0;
+    static ULONGLONG quietUntilMs = 0;
+    if (rev != lastQueuedRev) {
+        lastQueuedRev = rev;
+        quietUntilMs = GetTickCount64() + 2500;
+    }
+    if (slim::IsSlimWriteDeferred() || GetTickCount64() < quietUntilMs) return;
 
     // Lock HP is removed from slim; clear any stale state left by an older config.
     if (s.lockHp) g.engine->SetLockHp(rev, false);
