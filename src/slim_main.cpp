@@ -135,7 +135,7 @@ enum HitId : int {
     H_WEATHER,
     H_TIME,
     H_RESTOCK,
-    H_CLEANSE,   // settings: one-click cleanse of realm Pestilence outbreaks
+    H_CALAMITY_WEATHER, // settings: suppress calamity weather (weather lock only, no cleanse)
 };
 
 struct Hit {
@@ -158,6 +158,7 @@ struct SlimConfig {
     int insight = 0;
     int gather = 0;
     int weatherPreset = 0;
+    bool suppressCalamityWeather = false; // keep weather forced clear even inside outbreaks (no cleanse)
     int timePreset = 0;
     bool radar = false;
     int zoom = slim::kDefaultMapRangeIndex; // session-only zoom index into kMapRangeLevels (never persisted)
@@ -302,6 +303,7 @@ void LoadConfig() {
     g.cfg.weatherPreset = ReadInt(text, L"weatherPreset", 0, 0, static_cast<int>(std::size(kWeatherPresets)) - 1);
     if (!IsWeatherChoicePreset(g.cfg.weatherPreset)) g.cfg.weatherPreset = 0;
     g.cfg.timePreset = ReadInt(text, L"timePreset", 0, 0, kTimePresetCount - 1);
+    g.cfg.suppressCalamityWeather = ReadInt(text, L"suppressCalamityWeather", 0, 0, 1) != 0;
     g.cfg.radar = ReadInt(text, L"radar", 0, 0, 1) != 0;
     // Zoom is session-only (not persisted): always start at the surface default.
     g.cfg.zoom = slim::kDefaultMapRangeIndex;
@@ -351,11 +353,13 @@ void SaveConfig() {
     const int n = std::snprintf(head, sizeof(head),
         "{\n  \"parry\": %d,\n  \"exp\": %d,\n  \"insight\": %d,\n  \"gather\": %d,\n"
         "  \"weatherPreset\": %d,\n  \"timePreset\": %d,\n  \"radar\": %d,\n"
+        "  \"suppressCalamityWeather\": %d,\n"
         "  \"posX\": %d,\n  \"posY\": %d,\n"
         "  \"mmShortcuts\": %d,\n  \"mmVendor\": %d,\n  \"mmNpc\": %d,\n  \"mmQuest\": %d,\n  \"mmArea\": %d,\n  \"mmChest\": %d,\n"
         "  \"updateManifestUrl\": \"",
         g.cfg.parry, g.cfg.exp, g.cfg.insight, g.cfg.gather,
-        g.cfg.weatherPreset, g.cfg.timePreset, g.cfg.radar ? 1 : 0, g.cfg.posX, g.cfg.posY,
+        g.cfg.weatherPreset, g.cfg.timePreset, g.cfg.radar ? 1 : 0,
+        g.cfg.suppressCalamityWeather ? 1 : 0, g.cfg.posX, g.cfg.posY,
         g.cfg.mmShortcuts ? 1 : 0, g.cfg.mmVendor ? 1 : 0, g.cfg.mmNpc ? 1 : 0,
         g.cfg.mmQuest ? 1 : 0, g.cfg.mmArea ? 1 : 0, g.cfg.mmChest ? 1 : 0);
     if (n <= 0) return;
@@ -508,18 +512,23 @@ void SendSlimMerits(const LiveSnapshot& s) {
     if (s.realmWriteAllowed && s.weather.available && s.weather.writable) {
         static ULONGLONG lastWeatherReapplyMs = 0;
         const ULONGLONG nowMs = GetTickCount64();
-        // A non-auto preset is re-asserted periodically: in an active Pestilence
-        // outbreak the game can keep pushing its plague-weather channels back
-        // after the initial lock, which would bring the expensive calamity sky
-        // visuals back. Choose 系统 (auto) to stop re-asserting.
-        const bool drifted = g.cfg.weatherPreset != 0 &&
-                             (s.weather.dynamicEnabled ||
-                              s.weather.presetId != g.cfg.weatherPreset ||
-                              s.weather.plagued > 0.02f);
-        const bool needReapply = g.cfg.weatherPreset != 0
-            ? (drifted && nowMs - lastWeatherReapplyMs >= 1500)
-            : (g.weatherAppliedRev != rev);
-        if (needReapply && g.engine->RequestSetWeatherPreset(rev, g.cfg.weatherPreset)) {
+        // Calamity-weather suppression is an explicit opt-in switch: only while
+        // it is ON do we keep weather forced to Clear (1) and re-assert it when
+        // the game pushes plague-weather channels back inside an outbreak. With
+        // the switch OFF the selected weather preset behaves as before (applied
+        // once per world revision), so outbreak areas may show abnormal weather.
+        const int wantPreset = g.cfg.suppressCalamityWeather ? 1 : g.cfg.weatherPreset;
+        bool needReapply = false;
+        if (g.cfg.suppressCalamityWeather) {
+            const bool drifted = s.weather.dynamicEnabled || s.weather.presetId != 1 ||
+                                 s.weather.plagued > 0.02f || s.weather.fogginess > 0.55f ||
+                                 s.weather.precipitation > 0.02f || s.weather.thunderness > 0.02f;
+            needReapply = (g.weatherAppliedRev != rev) ||
+                          (drifted && nowMs - lastWeatherReapplyMs >= 1200);
+        } else {
+            needReapply = (g.weatherAppliedRev != rev);
+        }
+        if (needReapply && g.engine->RequestSetWeatherPreset(rev, wantPreset)) {
             g.weatherAppliedRev = rev;
             lastWeatherReapplyMs = nowMs;
         }
@@ -747,6 +756,8 @@ void DrawSimulatorIcon(HDC dc, int cx, int cy, COLORREF col, int radius = 0) {
     DeleteObject(pen);
 }
 
+void FillRoundedRect(HDC dc, const RECT& rc, int radius, COLORREF col);
+
 void DrawCombatBlock(HDC dc, const RECT& c) {
     const int left = c.left, right = c.right;
     int y = c.top + S(4);
@@ -851,21 +862,22 @@ void DrawWorldBlock(HDC dc, const RECT& c) {
         y += S(26) + S(6);
     }
 
-    // One-click Pestilence cleanse (upstream RunnableAreaAPI::CleanseWorld):
-    // removes all active outbreaks and their area afflictions in the realm.
-    const bool cleanseOk = g.snap.inWorld && g.snap.realmWriteAllowed &&
-                           g.snap.pestilence.cleanseAvailable;
+    // Calamity weather suppression switch (weather channels only). Does NOT
+    // cleanse Pestilence outbreaks, so outbreak areas remain farmable.
+    const bool calmOk = g.snap.inWorld && g.snap.realmWriteAllowed &&
+                        g.snap.weather.available && g.snap.weather.writable;
     {
-        RECT btn{left, y, right, y + S(26)};
-        const bool hov = IsHover(H_CLEANSE, 0);
-        COLORREF fill = kCtlWell, tc = kCtlTextOff;
-        if (cleanseOk) {
-            fill = hov ? kCtlHover : kCtlWell;
-            tc = hov ? kCtlTextOn : kCtlLabel;
+        RECT row{left, y, right, y + S(26)};
+        const bool hov = IsHover(H_CALAMITY_WEATHER, 0);
+        if (hov && calmOk) {
+            FillRoundedRect(dc, RECT{row.left, row.top + S(1), row.right, row.bottom - S(1)},
+                            S(8), kCtlHover);
         }
-        FillSolidRect(dc, btn, fill);
-        DrawText1(dc, L"清除灾厄 · 消除全部活跃爆发", btn, g.fSmall, tc, DT_CENTER);
-        AddHit(H_CLEANSE, btn, 0, cleanseOk);
+        DrawText1(dc, L"抑制灾厄天气", RECT{left + S(4), row.top, right - S(48), row.bottom},
+                  g.fBody, calmOk ? kCtlLabel : kCtlTextOff, DT_LEFT);
+        const RECT swrc{right - S(44), row.top + S(5), right - S(4), row.top + S(23)};
+        DrawSwitch(dc, swrc, g.cfg.suppressCalamityWeather, calmOk);
+        AddHit(H_CALAMITY_WEATHER, row, 0, calmOk);
         y += S(26);
     }
 }
@@ -1603,11 +1615,18 @@ void Activate(int id, int arg) {
         } else {
             SetFeedback(L"当前无法补货");
         }
-    } else if (id == H_CLEANSE) {
-        const bool ok = snap.inWorld && snap.realmWriteAllowed &&
-                        snap.pestilence.cleanseAvailable &&
-                        g.engine->RequestCleansePestilence(snap.worldRevision);
-        SetFeedback(ok ? L"已请求清除灾厄（已刷新怪物可能仍存在）" : L"当前无法清除灾厄");
+    } else if (id == H_CALAMITY_WEATHER) {
+        g.cfg.suppressCalamityWeather = !g.cfg.suppressCalamityWeather;
+        SaveConfig();
+        g.weatherAppliedRev = 0;
+        const bool on = g.cfg.suppressCalamityWeather;
+        if (snap.inWorld && snap.realmWriteAllowed && snap.weather.available && snap.weather.writable) {
+            const int preset = on ? 1 : g.cfg.weatherPreset; // ON: force Clear; OFF: restore chosen preset
+            if (g.engine->RequestSetWeatherPreset(snap.worldRevision, preset))
+                g.weatherAppliedRev = snap.worldRevision;
+        }
+        SetFeedback(on ? L"灾厄天气抑制：已开启（保留爆发，仅压住天气）"
+                       : L"灾厄天气抑制：已关闭");
     }
     InvalidateRect(g.hwnd, nullptr, FALSE);
 }
