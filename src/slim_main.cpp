@@ -60,7 +60,7 @@ constexpr int MAP_RADIUS = 136;
 constexpr int RIM_BTN_R = 14;       // circular rim buttons at 4/5/6/7/8/11/1 o'clock
 constexpr int RADAR_ROW_H = 21;
 constexpr int COMBAT_H = 120;
-constexpr int WORLD_H = 134;        // no radar toggle row (minimap is always visual)
+constexpr int WORLD_H = 168;        // weather + time + restock + cleanse rows
 constexpr int CONTENT_H = COMBAT_H + WORLD_H;
 constexpr int MAPCFG_ROW_H = 30;
 constexpr int PANEL_PAD = 12;       // inner padding between panel border and controls
@@ -135,6 +135,7 @@ enum HitId : int {
     H_WEATHER,
     H_TIME,
     H_RESTOCK,
+    H_CLEANSE,   // settings: one-click cleanse of realm Pestilence outbreaks
 };
 
 struct Hit {
@@ -834,6 +835,23 @@ void DrawWorldBlock(HDC dc, const RECT& c) {
         y += S(26) + S(6);
     }
 
+    // One-click Pestilence cleanse (upstream RunnableAreaAPI::CleanseWorld):
+    // removes all active outbreaks and their area afflictions in the realm.
+    const bool cleanseOk = g.snap.inWorld && g.snap.realmWriteAllowed &&
+                           g.snap.pestilence.cleanseAvailable;
+    {
+        RECT btn{left, y, right, y + S(26)};
+        const bool hov = IsHover(H_CLEANSE, 0);
+        COLORREF fill = kCtlWell, tc = kCtlTextOff;
+        if (cleanseOk) {
+            fill = hov ? kCtlHover : kCtlWell;
+            tc = hov ? kCtlTextOn : kCtlLabel;
+        }
+        FillSolidRect(dc, btn, fill);
+        DrawText1(dc, L"清除灾厄 · 消除全部活跃爆发", btn, g.fSmall, tc, DT_CENTER);
+        AddHit(H_CLEANSE, btn, 0, cleanseOk);
+        y += S(26);
+    }
 }
 
 void DrawGearIcon(HDC dc, int cx, int cy, COLORREF col) {
@@ -1569,6 +1587,11 @@ void Activate(int id, int arg) {
         } else {
             SetFeedback(L"当前无法补货");
         }
+    } else if (id == H_CLEANSE) {
+        const bool ok = snap.inWorld && snap.realmWriteAllowed &&
+                        snap.pestilence.cleanseAvailable &&
+                        g.engine->RequestCleansePestilence(snap.worldRevision);
+        SetFeedback(ok ? L"已请求清除灾厄（已刷新怪物可能仍存在）" : L"当前无法清除灾厄");
     }
     InvalidateRect(g.hwnd, nullptr, FALSE);
 }
