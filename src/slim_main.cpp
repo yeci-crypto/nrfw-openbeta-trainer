@@ -505,8 +505,24 @@ void SendSlimMerits(const LiveSnapshot& s) {
         g.engine->SetToggles(rev, p);
     }
 
-    if (s.realmWriteAllowed && s.weather.available && s.weather.writable && g.weatherAppliedRev != rev) {
-        if (g.engine->RequestSetWeatherPreset(rev, g.cfg.weatherPreset)) g.weatherAppliedRev = rev;
+    if (s.realmWriteAllowed && s.weather.available && s.weather.writable) {
+        static ULONGLONG lastWeatherReapplyMs = 0;
+        const ULONGLONG nowMs = GetTickCount64();
+        // A non-auto preset is re-asserted periodically: in an active Pestilence
+        // outbreak the game can keep pushing its plague-weather channels back
+        // after the initial lock, which would bring the expensive calamity sky
+        // visuals back. Choose 系统 (auto) to stop re-asserting.
+        const bool drifted = g.cfg.weatherPreset != 0 &&
+                             (s.weather.dynamicEnabled ||
+                              s.weather.presetId != g.cfg.weatherPreset ||
+                              s.weather.plagued > 0.02f);
+        const bool needReapply = g.cfg.weatherPreset != 0
+            ? (drifted && nowMs - lastWeatherReapplyMs >= 1500)
+            : (g.weatherAppliedRev != rev);
+        if (needReapply && g.engine->RequestSetWeatherPreset(rev, g.cfg.weatherPreset)) {
+            g.weatherAppliedRev = rev;
+            lastWeatherReapplyMs = nowMs;
+        }
     }
     if (g.cfg.timePreset >= 1 && s.realmWriteAllowed && s.realmTime.available && s.realmTime.writable &&
         g.timeAppliedRev != rev) {
