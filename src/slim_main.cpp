@@ -509,6 +509,23 @@ void SendSlimMerits(const LiveSnapshot& s) {
         g.engine->SetToggles(rev, p);
     }
 
+    if (g.cfg.suppressCalamityWeather) {
+        // Diagnostics: log what the engine actually reads back while suppression
+        // is on (throttled to ~3 s), so we can tell whether the game overrides
+        // the weather channels or whether the visual is a separate system.
+        static ULONGLONG lastWeatherLogMs = 0;
+        const ULONGLONG nowLogMs = GetTickCount64();
+        if (nowLogMs - lastWeatherLogMs >= 3000) {
+            lastWeatherLogMs = nowLogMs;
+            slim::diag::Log(L"WEATHER", L"suppress=1 rw=%d avail=%d wr=%d dyn=%d preset=%d plagued=%.2f fog=%.2f rain=%.2f thunder=%.2f",
+                            s.realmWriteAllowed ? 1 : 0, s.weather.available ? 1 : 0,
+                            s.weather.writable ? 1 : 0, s.weather.dynamicEnabled ? 1 : 0,
+                            s.weather.presetId, static_cast<double>(s.weather.plagued),
+                            static_cast<double>(s.weather.fogginess),
+                            static_cast<double>(s.weather.precipitation),
+                            static_cast<double>(s.weather.thunderness));
+        }
+    }
     if (s.realmWriteAllowed && s.weather.available && s.weather.writable) {
         static ULONGLONG lastWeatherReapplyMs = 0;
         const ULONGLONG nowMs = GetTickCount64();
@@ -523,8 +540,10 @@ void SendSlimMerits(const LiveSnapshot& s) {
             const bool drifted = s.weather.dynamicEnabled || s.weather.presetId != 1 ||
                                  s.weather.plagued > 0.02f || s.weather.fogginess > 0.55f ||
                                  s.weather.precipitation > 0.02f || s.weather.thunderness > 0.02f;
+            // SendSlimMerits is called from the 100 ms UI timer; re-request on
+            // every tick while drifted (one request per tick at most).
             needReapply = (g.weatherAppliedRev != rev) ||
-                          (drifted && nowMs - lastWeatherReapplyMs >= 1200);
+                          (drifted && nowMs - lastWeatherReapplyMs >= 90);
         } else {
             needReapply = (g.weatherAppliedRev != rev);
         }
